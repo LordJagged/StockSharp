@@ -260,8 +260,16 @@ public class GpuWoodiesCciCalculator : GpuIndicatorCalculatorBase<WoodiesCCI, Gp
 		var cciLength = prm.CciLength;
 		var smaLength = prm.SmaLength;
 
-		var cciValue = ComputeCci(flatCandles, globalIdx, cciLength, out var cciIsFormed);
-		var smaValue = ComputeSmaOfCci(flatCandles, globalIdx, cciLength, smaLength, cciValue, cciIsFormed, out var smaIsFormed);
+		var cciValue = ComputeCci(flatCandles, globalIdx, offset, cciLength, out var cciIsFormed);
+		var smaValue = ComputeSmaOfCci(flatCandles, globalIdx, offset, cciLength, smaLength, cciValue, cciIsFormed, out var smaIsFormed);
+
+		byte prevFormed = 0;
+		if (candleIdx > 0)
+		{
+			var prevGlobalIdx = globalIdx - 1;
+			var prevCci = ComputeCci(flatCandles, prevGlobalIdx, offset, cciLength, out var prevCciIsFormed);
+			ComputeSmaOfCci(flatCandles, prevGlobalIdx, offset, cciLength, smaLength, prevCci, prevCciIsFormed, out prevFormed);
+		}
 
 		flatResults[resIndex] = new()
 		{
@@ -270,44 +278,47 @@ public class GpuWoodiesCciCalculator : GpuIndicatorCalculatorBase<WoodiesCCI, Gp
 			Sma = smaValue,
 			CciIsFormed = cciIsFormed,
 			SmaIsFormed = smaIsFormed,
-			IsFormed = smaIsFormed,
+			IsFormed = prevFormed,
 		};
 	}
 
-	private static float ComputeCci(ArrayView<GpuCandle> candles, int globalIdx, int cciLength, out byte isFormed)
+	private static float ComputeCci(ArrayView<GpuCandle> candles, int globalIdx, int offset, int cciLength, out byte isFormed)
 	{
 		isFormed = 0;
 
-		if (cciLength <= 0 || globalIdx < 0)
+		var candleIdx = globalIdx - offset;
+		if (cciLength <= 0 || candleIdx < 0)
 			return float.NaN;
 
-		if (globalIdx < cciLength - 1)
+		if (candleIdx < cciLength - 1)
 			return float.NaN;
 
-		var sum = 0f;
+		var origin = GetTypicalPrice(candles[globalIdx - cciLength + 1]);
+		var sumOffset = 0d;
 		for (var i = 0; i < cciLength; i++)
-			sum += GetTypicalPrice(candles[globalIdx - i]);
+			sumOffset += GetTypicalPrice(candles[globalIdx - i]) - origin;
 
-		var mean = sum / cciLength;
-		var deviation = 0f;
+		var meanOffset = sumOffset / cciLength;
+		var deviation = 0d;
 		for (var i = 0; i < cciLength; i++)
 		{
-			var tp = GetTypicalPrice(candles[globalIdx - i]);
-			deviation += MathF.Abs(tp - mean);
+			var offsetPrice = GetTypicalPrice(candles[globalIdx - i]) - origin;
+			deviation += Math.Abs(offsetPrice - meanOffset);
 		}
 
 		deviation /= cciLength;
-		if (deviation == 0f)
+		if (deviation == 0d)
 			return float.NaN;
 
 		isFormed = 1;
-		var currentTp = GetTypicalPrice(candles[globalIdx]);
-		return (currentTp - mean) / (0.015f * deviation);
+		var currentOffset = GetTypicalPrice(candles[globalIdx]) - origin;
+		return (float)((currentOffset - meanOffset) / (0.015d * deviation));
 	}
 
 	private static float ComputeSmaOfCci(
 		ArrayView<GpuCandle> candles,
 		int globalIdx,
+		int offset,
 		int cciLength,
 		int smaLength,
 		float currentCci,
@@ -328,15 +339,16 @@ public class GpuWoodiesCciCalculator : GpuIndicatorCalculatorBase<WoodiesCCI, Gp
 		if (currentCciIsFormed == 0)
 			return float.NaN;
 
+		var candleIdx = globalIdx - offset;
 		var minIndex = cciLength - 1 + (smaLength - 1);
-		if (globalIdx < minIndex)
+		if (candleIdx < minIndex)
 			return float.NaN;
 
-		var sum = currentCci;
+		var sum = (double)currentCci;
 		for (var i = 1; i < smaLength; i++)
 		{
 			var idx = globalIdx - i;
-			var cciValue = ComputeCci(candles, idx, cciLength, out var cciIsFormed);
+			var cciValue = ComputeCci(candles, idx, offset, cciLength, out var cciIsFormed);
 			if (cciIsFormed == 0 || float.IsNaN(cciValue))
 				return float.NaN;
 
@@ -344,9 +356,9 @@ public class GpuWoodiesCciCalculator : GpuIndicatorCalculatorBase<WoodiesCCI, Gp
 		}
 
 		isFormed = 1;
-		return sum / smaLength;
+		return (float)(sum / smaLength);
 	}
 
-	private static float GetTypicalPrice(GpuCandle candle)
-	=> (candle.High + candle.Low + candle.Close) / 3f;
+	private static double GetTypicalPrice(GpuCandle candle)
+		=> ((double)candle.High + candle.Low + candle.Close) / 3d;
 }

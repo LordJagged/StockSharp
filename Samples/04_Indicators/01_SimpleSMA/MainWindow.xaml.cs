@@ -1,14 +1,17 @@
 ﻿namespace StockSharp.Samples.Indicators.SimpleSMA;
 
 using System;
+using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Media;
 
 using Ecng.Drawing;
+using Ecng.IO;
 
-using StockSharp.Algo;
 using StockSharp.Algo.Indicators;
 using StockSharp.Algo.Storages;
 using StockSharp.Configuration;
+using StockSharp.Xaml;
 using StockSharp.Xaml.Charting;
 using StockSharp.Charting;
 using StockSharp.Messages;
@@ -19,10 +22,16 @@ using StockSharp.Messages;
 public partial class MainWindow
 {
 	private readonly string _pathHistory = Paths.HistoryDataPath;
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	public MainWindow()
 	{
 		InitializeComponent();
+	}
+
+	private void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
 
 		var chartArea = new ChartArea();
 		Chart.AddArea(chartArea);
@@ -37,26 +46,29 @@ public partial class MainWindow
 		};
 		Chart.AddElement(chartArea, chartIndicatorElement);
 
-		var secId = "SBER@TQBR".ToSecurityId();
-
-		var candleStorage = new StorageRegistry().GetTimeFrameCandleMessageStorage(secId, TimeSpan.FromMinutes(1), new LocalMarketDataDrive(_pathHistory), StorageFormats.Binary);
-		var candles = candleStorage.Load(Paths.HistoryBeginDate, Paths.HistoryEndDate);
-
-		var indicator = new SimpleMovingAverage()
+		Task.Run(async () =>
 		{
-			Length = 10
-		};
+			var secId = Paths.HistoryDefaultSecurity.ToSecurityId();
 
-		foreach (var candle in candles)
-		{
-			var indicatorValue = indicator.Process(candle);
-			var chartDrawData = new ChartDrawData();
+			var candleStorage = new StorageRegistry().GetTimeFrameCandleMessageStorage(secId, TimeSpan.FromMinutes(1), new LocalMarketDataDrive(_fileSystem, _pathHistory), StorageFormats.Binary);
+			var candles = candleStorage.LoadAsync(Paths.HistoryBeginDate, Paths.HistoryEndDate);
 
-			chartDrawData.Group(candle.OpenTime)
-				.Add(chartCandleElement, candle)
-				.Add(chartIndicatorElement, indicatorValue);
+			var indicator = new SimpleMovingAverage()
+			{
+				Length = 10
+			};
 
-			Chart.Draw(chartDrawData);
-		}
+			await foreach (var candle in candles)
+			{
+				var indicatorValue = indicator.Process(candle);
+				var chartDrawData = new ChartDrawData();
+
+				chartDrawData.Group(candle.OpenTime)
+					.Add(chartCandleElement, candle)
+					.Add(chartIndicatorElement, indicatorValue);
+
+				Chart.Draw(chartDrawData);
+			}
+		});
 	}
 }

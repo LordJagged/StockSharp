@@ -1,9 +1,5 @@
 namespace StockSharp.Algo.Storages;
 
-using Ecng.Linq;
-
-using Nito.AsyncEx;
-
 abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 	where TMessage : Message, IServerTimeMessage
 {
@@ -11,7 +7,8 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 	private readonly Func<TMessage, TId> _getId;
 	private readonly Func<TMessage, bool> _isValid;
 	private readonly SynchronizedDictionary<DateTime, AsyncReaderWriterLock> _locks = [];
-	private readonly SynchronizedDictionary<DateTime, IMarketDataMetaInfo> _dateMetaInfos = [];
+	private readonly AsyncReaderWriterLock _dateMetaInfosLock = new();
+	private readonly Dictionary<DateTime, IMarketDataMetaInfo> _dateMetaInfos = [];
 
 	protected MarketDataStorage(SecurityId securityId, DataType dataType, Func<TMessage, SecurityId> getSecurityId, Func<TMessage, TId> getId, IMarketDataSerializer<TMessage> serializer, IMarketDataStorageDrive drive, Func<TMessage, bool> isValid)
 	{
@@ -31,7 +28,7 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 		_isValid = isValid ?? throw new ArgumentNullException(nameof(isValid));
 	}
 
-	ValueTask<IEnumerable<DateTime>> IMarketDataStorage.GetDatesAsync(CancellationToken cancellationToken) => Drive.GetDatesAsync(cancellationToken);
+	IAsyncEnumerable<DateTime> IMarketDataStorage.GetDatesAsync() => Drive.GetDatesAsync();
 
 	private readonly DataType _dataType;
 	DataType IMarketDataStorage.DataType => _dataType;
@@ -87,7 +84,7 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 
 			try
 			{
-				var metaInfo = GetInfo(stream, date);
+				var metaInfo = await GetInfo(stream, date, cancellationToken);
 
 				if (metaInfo == null)
 				{
@@ -95,7 +92,7 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 					metaInfo = Serializer.CreateMetaInfo(date);
 				}
 
-				var diff = Save(stream, metaInfo, newItems, false);
+				var diff = await SaveAsync(stream, metaInfo, newItems, false, cancellationToken);
 
 				if (diff == 0)
 					continue;
@@ -117,7 +114,7 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 		return count;
 	}
 
-	private int Save(Stream stream, IMarketDataMetaInfo metaInfo, TMessage[] data, bool isOverride)
+	private async ValueTask<int> SaveAsync(Stream stream, IMarketDataMetaInfo metaInfo, TMessage[] data, bool isOverride, CancellationToken cancellationToken)
 	{
 		if (stream == null)
 			throw new ArgumentNullException(nameof(stream));
@@ -191,7 +188,7 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 
 		var newDayData = new MemoryStream();
 
-		Serializer.Serialize(newDayData, data, metaInfo);
+		await Serializer.SerializeAsync(newDayData, data, metaInfo, cancellationToken);
 
 		if (isOverride)
 			metaInfo.Count = data.Length;
@@ -253,59 +250,55 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 
 			try
 			{
-				var metaInfo = GetInfo(stream, date);
+				var metaInfo = await GetInfo(stream, date, cancellationToken);
 
 				if (metaInfo == null)
 					continue;
 
-				var count = metaInfo.Count;
+				var loadedData = new Dictionary<TId, List<TMessage>>();
 
-				if (count != group.Count())
+				await foreach (var item in Serializer.DeserializeAsync(stream, metaInfo).WithEnforcedCancellation(cancellationToken))
 				{
-					var loadedData = new Dictionary<TId, List<TMessage>>();
+					var id = _getId(item);
 
-					foreach (var item in Serializer.Deserialize(stream, metaInfo))
+					var loadedItems = loadedData.TryGetValue(id);
+
+					if (loadedItems == null)
 					{
-						var id = _getId(item);
-
-						var loadedItems = loadedData.TryGetValue(id);
-
-						if (loadedItems == null)
-						{
-							loadedItems = [item];
-							loadedData.Add(id, loadedItems);
-						}
-						else
-							loadedItems.Add(item);
+						loadedItems = [item];
+						loadedData.Add(id, loadedItems);
 					}
+					else
+						loadedItems.Add(item);
+				}
 
-					foreach (var item in group)
-						loadedData.Remove(_getId(item));
+				// A delete names records, so what is removed is what the day actually holds of them.
+				// Matching by how many were asked for would drop a whole day for records it never had.
+				var removed = false;
+
+				foreach (var item in group)
+					removed |= loadedData.Remove(_getId(item));
+
+				stream.Dispose();
+				stream = null;
+
+				if (!removed)
+					continue;
+
+				if (loadedData.Count > 0)
+				{
+					stream = await LoadStreamAsync(date, false, cancellationToken);
+
+					await SaveAsync(stream, Serializer.CreateMetaInfo(date),
+						[.. loadedData.Values.SelectMany(l => l)], true,
+						cancellationToken);
 
 					stream.Dispose();
 					stream = null;
-
-					if (loadedData.Count > 0)
-					{
-						stream = await LoadStreamAsync(date, false, cancellationToken);
-
-						Save(stream, Serializer.CreateMetaInfo(date),
-							[.. loadedData.Values.SelectMany(l => l)], true);
-
-						stream.Dispose();
-						stream = null;
-					}
-					else
-					{
-						await ((IMarketDataStorage)this).DeleteAsync(date, cancellationToken);
-					}
 				}
 				else
 				{
-					stream.Dispose();
-					stream = null;
-
-					await ((IMarketDataStorage)this).DeleteAsync(date, cancellationToken);
+					await DoDelete(date, cancellationToken);
 				}
 			}
 			finally
@@ -315,25 +308,27 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 		}
 	}
 
-	public async IAsyncEnumerable<TMessage> LoadAsync(DateTime date, [EnumeratorCancellation]CancellationToken cancellationToken)
+	public IAsyncEnumerable<TMessage> LoadAsync(DateTime date)
 	{
-		date = date.Date;
+		return Impl(this, date);
 
-		using var _ = await GetReadSync(date, cancellationToken);
-
-		using var stream = await LoadStreamAsync(date, true, cancellationToken);
-
-		var metaInfo = GetInfo(stream, date);
-
-		if (metaInfo == null)
-			yield break;
-
-		var msgs = Serializer.Deserialize(stream, metaInfo);
-
-		foreach (var msg in msgs)
+		static async IAsyncEnumerable<TMessage> Impl(MarketDataStorage<TMessage, TId> storage, DateTime date, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
-			cancellationToken.ThrowIfCancellationRequested();
-			yield return msg;
+			date = date.Date;
+
+			using var _ = await storage.GetReadSync(date, cancellationToken);
+
+			using var stream = await storage.LoadStreamAsync(date, true, cancellationToken);
+
+			var metaInfo = await storage.GetInfo(stream, date, cancellationToken);
+
+			if (metaInfo == null)
+				yield break;
+
+			await foreach (var msg in storage.Serializer.DeserializeAsync(stream, metaInfo).WithEnforcedCancellation(cancellationToken))
+			{
+				yield return msg;
+			}
 		}
 	}
 
@@ -344,10 +339,10 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 		using var _ = await GetReadSync(date, cancellationToken);
 
 		using var stream = await LoadStreamAsync(date, true, cancellationToken);
-		return GetInfo(stream, date);
+		return await GetInfo(stream, date, cancellationToken);
 	}
 
-	private IMarketDataMetaInfo GetInfo(Stream stream, DateTime date)
+	private async ValueTask<IMarketDataMetaInfo> GetInfo(Stream stream, DateTime date, CancellationToken cancellationToken)
 	{
 		if (stream == Stream.Null)
 			return null;
@@ -356,17 +351,17 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 
 		if (Serializer.Format == StorageFormats.Csv)
 		{
-			metaInfo = _dateMetaInfos.SafeAdd(date, d =>
+			metaInfo = await _dateMetaInfos.SafeAddAsync(_dateMetaInfosLock, date, async (d, ct) =>
 			{
 				var info = Serializer.CreateMetaInfo(date);
-				info.Read(stream);
+				await info.ReadAsync(stream, ct);
 				return info;
-			});
+			}, cancellationToken);
 		}
 		else
 		{
 			metaInfo = Serializer.CreateMetaInfo(date);
-			metaInfo.Read(stream);
+			await metaInfo.ReadAsync(stream, cancellationToken);
 		}
 
 		return metaInfo;
@@ -378,12 +373,19 @@ abstract class MarketDataStorage<TMessage, TId> : IMarketDataStorage<TMessage>
 
 		using var _ = await GetWriteSync(date, cancellationToken);
 
-		await Drive.DeleteAsync(date, cancellationToken);
-		_dateMetaInfos.Remove(date);
+		await DoDelete(date, cancellationToken);
 	}
 
-	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date, CancellationToken cancellationToken)
+	private async ValueTask DoDelete(DateTime date, CancellationToken cancellationToken)
 	{
-		return LoadAsync(date, cancellationToken);
+		await Drive.DeleteAsync(date, cancellationToken);
+
+		using (await _dateMetaInfosLock.WriterLockAsync(cancellationToken))
+			_dateMetaInfos.Remove(date);
+	}
+
+	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date)
+	{
+		return LoadAsync(date);
 	}
 }

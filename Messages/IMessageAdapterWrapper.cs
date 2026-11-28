@@ -14,8 +14,15 @@ public interface IMessageAdapterWrapper : IMessageAdapter
 /// <summary>
 /// Base implementation of <see cref="IMessageAdapterWrapper"/>.
 /// </summary>
-public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessageAdapterWrapper
+public abstract class MessageAdapterWrapper : IMessageAdapterWrapper
 {
+	/// <summary>
+	/// Create a copy of the adapter.
+	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Copy.</returns>
+	public abstract ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken);
+
 	private IMessageAdapter _innerAdapter;
 
 	/// <summary>
@@ -34,10 +41,15 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 		if (adapter == null)
 			throw new ArgumentNullException(nameof(adapter));
 
-		if (adapter is IMessageAdapterWrapper wrapper)
-			return GetUnderlyingAdapter(wrapper.InnerAdapter);
+		if (adapter is IMessageAdapterWrapper wrapper && wrapper.InnerAdapter is IMessageAdapter inner)
+			return GetUnderlyingAdapter(inner);
 
 		return adapter;
+	}
+
+	private void Unsub()
+	{
+		_innerAdapter.NewOutMessageAsync -= InnerAdapterNewOutMessageAsync;
 	}
 
 	/// <inheritdoc />
@@ -50,12 +62,14 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 				return;
 
 			if (_innerAdapter != null)
-				_innerAdapter.NewOutMessage -= InnerAdapterNewOutMessage;
+				Unsub();
 
 			_innerAdapter = value;
 
 			if (_innerAdapter != null)
-				_innerAdapter.NewOutMessage += InnerAdapterNewOutMessage;
+			{
+				_innerAdapter.NewOutMessageAsync += InnerAdapterNewOutMessageAsync;
+			}
 		}
 	}
 
@@ -68,64 +82,32 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	/// Process <see cref="InnerAdapter"/> output message.
 	/// </summary>
 	/// <param name="message">The message.</param>
-	protected virtual void InnerAdapterNewOutMessage(Message message)
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected virtual ValueTask InnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (message.IsBack())
-			RaiseNewOutMessage(message);
+			return RaiseNewOutMessageAsync(message, cancellationToken);
 		else
-			OnInnerAdapterNewOutMessage(message);
+			return OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Process <see cref="InnerAdapter"/> output message.
 	/// </summary>
 	/// <param name="message">The message.</param>
-	protected virtual void OnInnerAdapterNewOutMessage(Message message)
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected virtual ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		RaiseNewOutMessage(message);
+		return RaiseNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
-	/// To call the event <see cref="NewOutMessage"/>.
+	/// To call the event <see cref="NewOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="message">The message.</param>
-	protected void RaiseNewOutMessage(Message message)
-	{
-		NewOutMessage?.Invoke(message);
-	}
-
-	ChannelStates IMessageChannel.State => InnerAdapter.State;
-
-	void IMessageChannel.Open()
-	{
-		InnerAdapter.Open();
-	}
-
-	void IMessageChannel.Close()
-	{
-		InnerAdapter.Close();
-	}
-
-	void IMessageChannel.Suspend()
-	{
-		InnerAdapter.Suspend();
-	}
-
-	void IMessageChannel.Resume()
-	{
-		InnerAdapter.Resume();
-	}
-
-	void IMessageChannel.Clear()
-	{
-		InnerAdapter.Clear();
-	}
-
-	event Action IMessageChannel.StateChanged
-	{
-		add => InnerAdapter.StateChanged += value;
-		remove => InnerAdapter.StateChanged -= value;
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask RaiseNewOutMessageAsync(Message message, CancellationToken cancellationToken)
+		=> NewOutMessageAsync.InvokeAsync(message, cancellationToken);
 
 	/// <summary>
 	/// Auto send <see cref="Message.BackMode"/> messages to <see cref="InnerAdapter"/>.
@@ -133,7 +115,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	protected virtual bool SendInBackFurther => true;
 
 	/// <inheritdoc />
-	public virtual bool SendInMessage(Message message)
+	public virtual async ValueTask SendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (message.IsBack())
 		{
@@ -145,18 +127,27 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 			{
 				if (SendInBackFurther)
 				{
-					return InnerAdapter.SendInMessage(message);
+					await InnerAdapter.SendInMessageAsync(message, cancellationToken);
+					return;
 				}
 			}
 		}
 
 		try
 		{
-			return OnSendInMessage(message);
+			await OnSendInMessageAsync(message, cancellationToken);
+		}
+		catch (OperationCanceledException)
+		{
+			// operation was cancelled by caller
+		}
+		catch (Exception ex) when (message.Type == MessageTypes.Disconnect && ex is ObjectDisposedException)
+		{
+			// adapter may have already cleaned up during disconnect
 		}
 		catch (Exception ex)
 		{
-			RaiseNewOutMessage(message.CreateErrorResponse(ex, this));
+			await RaiseNewOutMessageAsync(message.CreateErrorResponse(ex, this), cancellationToken);
 			throw;
 		}
 	}
@@ -165,31 +156,35 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	/// Send message.
 	/// </summary>
 	/// <param name="message">Message.</param>
-	/// <returns><see langword="true"/> if the specified message was processed successfully, otherwise, <see langword="false"/>.</returns>
-	protected virtual bool OnSendInMessage(Message message)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected virtual ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		return InnerAdapter.SendInMessage(message);
+		return InnerAdapter.SendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public event Action<Message> NewOutMessage;
+	public event Func<Message, CancellationToken, ValueTask> NewOutMessageAsync;
 
 	/// <summary>
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public virtual void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public virtual async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		InnerAdapter.Load(storage);
+		await InnerAdapter.LoadAsync(storage, cancellationToken);
 	}
 
 	/// <summary>
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public virtual void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public virtual async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		InnerAdapter.Save(storage);
+		await InnerAdapter.SaveAsync(storage, cancellationToken);
 	}
 
 	Guid ILogSource.Id => InnerAdapter.Id;
@@ -223,9 +218,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	}
 
 	/// <inheritdoc />
-	public DateTime CurrentTimeUtc => InnerAdapter.CurrentTimeUtc;
-
-	DateTimeOffset ILogSource.CurrentTime => CurrentTimeUtc;
+	public DateTime CurrentTime => InnerAdapter.CurrentTime;
 
 	bool ILogSource.IsRoot => InnerAdapter.IsRoot;
 
@@ -263,8 +256,8 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	public virtual IEnumerable<MessageTypes> NotSupportedResultMessages => InnerAdapter.NotSupportedResultMessages;
 
 	/// <inheritdoc />
-	public virtual IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId, DateTime? from, DateTime? to)
-		=> InnerAdapter.GetSupportedMarketDataTypes(securityId, from, to);
+	public virtual IAsyncEnumerable<DataType> GetSupportedMarketDataTypesAsync(SecurityId securityId, DateTime? from, DateTime? to)
+		=> InnerAdapter.GetSupportedMarketDataTypesAsync(securityId, from, to);
 
 	/// <inheritdoc />
 	public TimeSpan HeartbeatInterval
@@ -295,12 +288,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	public virtual bool IsSupportCandlesPriceLevels(MarketDataMessage subscription) => InnerAdapter.IsSupportCandlesPriceLevels(subscription);
 
 	/// <inheritdoc />
-	public virtual bool IsSupportPartialDownloading => InnerAdapter.IsSupportPartialDownloading;
-
-	/// <inheritdoc />
 	public virtual MessageAdapterCategories Categories => InnerAdapter.Categories;
-
-	IEnumerable<Tuple<string, Type>> IMessageAdapter.SecurityExtendedFields => InnerAdapter.SecurityExtendedFields;
 
 	/// <inheritdoc />
 	public virtual IEnumerable<int> SupportedOrderBookDepths => InnerAdapter.SupportedOrderBookDepths;
@@ -322,7 +310,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 
 	Type IMessageAdapter.OrderConditionType => InnerAdapter.OrderConditionType;
 
-	bool IMessageAdapter.HeartbeatBeforConnect => InnerAdapter.HeartbeatBeforConnect;
+	bool IMessageAdapter.HeartbeatBeforeConnect => InnerAdapter.HeartbeatBeforeConnect;
 
 	Uri IMessageAdapter.Icon => InnerAdapter.Icon;
 
@@ -352,15 +340,13 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 
 	string[] IMessageAdapter.AssociatedBoards => InnerAdapter.AssociatedBoards;
 
+	TimeSpan IMessageAdapter.DisconnectTimeout => InnerAdapter.DisconnectTimeout;
+
+	int IMessageAdapter.MaxParallelMessages { get => InnerAdapter.MaxParallelMessages; set => InnerAdapter.MaxParallelMessages = value; }
+	TimeSpan IMessageAdapter.FaultDelay { get => InnerAdapter.FaultDelay; set => InnerAdapter.FaultDelay = value; }
+
 	IOrderLogMarketDepthBuilder IMessageAdapter.CreateOrderLogMarketDepthBuilder(SecurityId securityId)
 		=> InnerAdapter.CreateOrderLogMarketDepthBuilder(securityId);
-
-	/// <inheritdoc />
-	public virtual TimeSpan GetHistoryStepSize(SecurityId securityId, DataType dataType, out TimeSpan iterationInterval)
-		=> InnerAdapter.GetHistoryStepSize(securityId, dataType, out iterationInterval);
-
-	/// <inheritdoc />
-	public virtual int? GetMaxCount(DataType dataType) => InnerAdapter.GetMaxCount(dataType);
 
 	/// <inheritdoc />
 	public virtual bool IsAllDownloadingSupported(DataType dataType)
@@ -370,8 +356,8 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	public virtual bool IsSecurityRequired(DataType dataType)
 		=> InnerAdapter.IsSecurityRequired(dataType);
 
-	void IMessageAdapter.SendOutMessage(Message message)
-		=> InnerAdapter.SendOutMessage(message);
+	ValueTask IMessageAdapter.SendOutMessageAsync(Message message, CancellationToken cancellationToken)
+		=> InnerAdapter.SendOutMessageAsync(message, cancellationToken);
 
 	/// <inheritdoc />
 	public virtual void Dispose()
@@ -379,7 +365,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 		if (InnerAdapter is null)
 			return;
 
-		InnerAdapter.NewOutMessage -= InnerAdapterNewOutMessage;
+		Unsub();
 
 		if (OwnInnerAdapter)
 			InnerAdapter.Dispose();
@@ -393,7 +379,7 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	/// <inheritdoc />
 	public void LogVerbose(string message, params object[] args)
 		=> this.AddVerboseLog(message, args);
-	
+
 	/// <inheritdoc />
 	public void LogDebug(string message, params object[] args)
 		=> this.AddDebugLog(message, args);
@@ -401,11 +387,11 @@ public abstract class MessageAdapterWrapper : Cloneable<IMessageChannel>, IMessa
 	/// <inheritdoc />
 	public void LogInfo(string message, params object[] args)
 		=> this.AddInfoLog(message, args);
-	
+
 	/// <inheritdoc />
 	public void LogWarning(string message, params object[] args)
 		=> this.AddWarningLog(message, args);
-	
+
 	/// <inheritdoc />
 	public void LogError(string message, params object[] args)
 		=> this.AddErrorLog(message, args);

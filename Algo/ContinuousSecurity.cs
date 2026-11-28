@@ -25,6 +25,57 @@ public static class BasketCodes
 	/// <see cref="VolumeContinuousSecurity"/>
 	/// </summary>
 	public const string VolumeContinuous = "CV";
+
+	/// <summary>
+	/// <see cref="WeightedIndexSecurity"/>
+	/// </summary>
+	public const string WeightedIndex = "WI";
+
+	/// <summary>
+	/// <see cref="Expressions.ExpressionIndexSecurity"/>
+	/// </summary>
+	public const string ExpressionIndex = "EI";
+
+	/// <summary>
+	/// <see cref="Derivatives.OffsetBasketStrike"/>: the options of the strikes a given number of steps from the money.
+	/// </summary>
+	public const string OffsetStrike = "SO";
+
+	/// <summary>
+	/// <see cref="Derivatives.VolatilityBasketStrike"/>: the options whose implied volatility is within a range.
+	/// </summary>
+	public const string VolatilityStrike = "SV";
+
+	/// <summary>
+	/// All continuous security codes.
+	/// </summary>
+	public static readonly ISet<string> AllContinuous = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+	{
+		ExpirationContinuous,
+		VolumeContinuous,
+	};
+
+	/// <summary>
+	/// All index security codes.
+	/// </summary>
+	public static readonly ISet<string> AllIndexes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+	{
+		WeightedIndex,
+		ExpressionIndex,
+	};
+
+	/// <summary>
+	/// All basket security codes.
+	/// </summary>
+	public static readonly ISet<string> All = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+	{
+		ExpirationContinuous,
+		VolumeContinuous,
+		WeightedIndex,
+		ExpressionIndex,
+		OffsetStrike,
+		VolatilityStrike,
+	};
 }
 
 /// <summary>
@@ -94,7 +145,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		public override void Add(SecurityId key, DateTime value)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				base.Add(key, value);
 				RefreshRanges();
@@ -103,7 +154,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		public override bool Remove(SecurityId key)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (base.Remove(key))
 				{
@@ -117,7 +168,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		public override void Clear()
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				base.Clear();
 
@@ -160,7 +211,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		public SecurityId GetSecurity(DateTime marketTime)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				var security = default(SecurityId);
 
@@ -193,7 +244,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		SecurityId? IExpirationJumpList.GetNextSecurity(SecurityId security)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (!ContainsKey(security))
 					throw new ArgumentException(LocalizedStrings.NotInternalSecurity.Put(security));
@@ -205,7 +256,7 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 
 		SecurityId? IExpirationJumpList.GetPrevSecurity(SecurityId security)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (!ContainsKey(security))
 					throw new ArgumentException(LocalizedStrings.NotInternalSecurity.Put(security));
@@ -252,14 +303,14 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 	/// <inheritdoc />
 	protected override string ToSerializedString()
 	{
-		lock (_expirationJumps.SyncRoot)
+		using (_expirationJumps.EnterScope())
 			return _expirationJumps.Select(j => $"{j.Key.ToStringId()}={j.Value.ToString(_dateFormat)}").JoinComma();
 	}
 
 	/// <inheritdoc />
 	protected override void FromSerializedString(string text)
 	{
-		lock (_expirationJumps.SyncRoot)
+		using (_expirationJumps.EnterScope())
 		{
 			_expirationJumps.Clear();
 
@@ -269,6 +320,10 @@ public class ExpirationContinuousSecurity : ContinuousSecurity
 			_expirationJumps.AddRange(text.SplitByComma().Select(p =>
 			{
 				var parts = p.SplitByEqual();
+
+				if (parts.Length < 2)
+					throw new InvalidOperationException($"Invalid format: {p}");
+
 				return new KeyValuePair<SecurityId, DateTime>(parts[0].ToSecurityId(), parts[1].ToDateTime(_dateFormat).UtcKind());
 			}));
 		}
@@ -314,6 +369,7 @@ public class VolumeContinuousSecurity : ContinuousSecurity
 	/// <summary>
 	/// Volume trigger causes switch to the next contract.
 	/// </summary>
+	[Required]
 	[Display(
 		ResourceType = typeof(LocalizedStrings),
 		Name = LocalizedStrings.VolumeKey,
@@ -333,7 +389,7 @@ public class VolumeContinuousSecurity : ContinuousSecurity
 	/// <inheritdoc />
 	protected override string ToSerializedString()
 	{
-		lock (InnerSecurities.SyncRoot)
+		using (InnerSecurities.EnterScope())
 		{
 			return $"{IsOpenInterest},{VolumeLevel}," + InnerSecurities.Select(id => id.ToStringId()).JoinComma();
 		}
@@ -347,7 +403,7 @@ public class VolumeContinuousSecurity : ContinuousSecurity
 		IsOpenInterest = parts[0].To<bool>();
 		VolumeLevel = parts[1].ToUnit();
 
-		lock (InnerSecurities.SyncRoot)
+		using (InnerSecurities.EnterScope())
 		{
 			InnerSecurities.Clear();
 			InnerSecurities.AddRange(parts.Skip(2).Select(p => p.ToSecurityId()));

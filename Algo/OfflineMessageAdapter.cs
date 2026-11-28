@@ -1,20 +1,32 @@
-﻿namespace StockSharp.Algo;
+namespace StockSharp.Algo;
 
 /// <summary>
 /// The messages adapter keeping message until connection will be done.
 /// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="OfflineMessageAdapter"/>.
-/// </remarks>
-/// <param name="innerAdapter">Underlying adapter.</param>
-public class OfflineMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapterWrapper(innerAdapter)
+public class OfflineMessageAdapter : MessageAdapterWrapper
 {
-	private bool _connected;
-	private readonly SyncObject _syncObject = new();
-	private readonly List<Message> _suspendedIn = [];
-	private readonly PairSet<long, ISubscriptionMessage> _pendingSubscriptions = [];
-	private readonly PairSet<long, OrderRegisterMessage> _pendingRegistration = [];
-	private int _maxMessageCount = 10000;
+	private readonly IOfflineManager _manager;
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="OfflineMessageAdapter"/>.
+	/// </summary>
+	/// <param name="innerAdapter">Underlying adapter.</param>
+	public OfflineMessageAdapter(IMessageAdapter innerAdapter)
+		: base(innerAdapter)
+	{
+		_manager = new OfflineManager(this, () => new ProcessSuspendedMessage(this), new OfflineManagerState());
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="OfflineMessageAdapter"/> with a custom manager.
+	/// </summary>
+	/// <param name="innerAdapter">Underlying adapter.</param>
+	/// <param name="manager">Offline manager.</param>
+	public OfflineMessageAdapter(IMessageAdapter innerAdapter, IOfflineManager manager)
+		: base(innerAdapter)
+	{
+		_manager = manager ?? throw new ArgumentNullException(nameof(manager));
+	}
 
 	/// <summary>
 	/// Max message queue count. The default value is 10000.
@@ -24,311 +36,58 @@ public class OfflineMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapte
 	/// </remarks>
 	public int MaxMessageCount
 	{
-		get => _maxMessageCount;
-		set
-		{
-			if (value < -1)
-				throw new ArgumentOutOfRangeException(nameof(value), value, LocalizedStrings.InvalidValue);
-
-			_maxMessageCount = value;
-		}
+		get => _manager.MaxMessageCount;
+		set => _manager.MaxMessageCount = value;
 	}
 
 	/// <inheritdoc />
 	protected override bool SendInBackFurther => false;
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		void ProcessOrderReplaceMessage(OrderReplaceMessage replaceMsg)
+		var (toInner, toOut, shouldForward) = _manager.ProcessInMessage(message);
+
+		if (toInner.Length > 0)
 		{
-			if (!_pendingRegistration.TryGetAndRemove(replaceMsg.OriginalTransactionId, out var originOrderMsg))
-				_suspendedIn.Add(replaceMsg);
+			if (toInner.Length == 1)
+				await base.OnSendInMessageAsync(toInner[0], cancellationToken);
 			else
-			{
-				_suspendedIn.Remove(originOrderMsg);
-
-				RaiseNewOutMessage(new ExecutionMessage
-				{
-					DataTypeEx = DataType.Transactions,
-					HasOrderInfo = true,
-					OriginalTransactionId = replaceMsg.OriginalTransactionId,
-					ServerTime = CurrentTimeUtc,
-					OrderState = OrderStates.Done,
-					OrderType = originOrderMsg.OrderType,
-				});
-
-				var orderMsg = new OrderRegisterMessage();
-
-				replaceMsg.CopyTo(orderMsg);
-
-				_pendingRegistration.Add(replaceMsg.TransactionId, orderMsg);
-				StoreMessage(orderMsg);
-			}
+				await toInner.Select(msg => base.OnSendInMessageAsync(msg, cancellationToken)).WhenAll();
 		}
 
-		switch (message.Type)
+		if (toOut.Length > 0)
 		{
-			case MessageTypes.Reset:
-			{
-				lock (_syncObject)
-				{
-					_connected = false;
-
-					_suspendedIn.Clear();
-					_pendingSubscriptions.Clear();
-				}
-
-				break;
-			}
-			case MessageTypes.Connect:
-			case MessageTypes.Disconnect:
-			case ExtendedMessageTypes.Reconnect:
-				break;
-			case MessageTypes.Time:
-			{
-				lock (_syncObject)
-				{
-					if (!_connected)
-					{
-						var timeMsg = (TimeMessage)message;
-
-						if (timeMsg.OfflineMode == MessageOfflineModes.Ignore)
-							break;
-
-						return true;
-					}
-				}
-
-				break;
-			}
-			case MessageTypes.OrderRegister:
-			{
-				lock (_syncObject)
-				{
-					if (!_connected)
-					{
-						var orderMsg = (OrderRegisterMessage)message.Clone();
-
-						_pendingRegistration.Add(orderMsg.TransactionId, orderMsg);
-						StoreMessage(orderMsg);
-
-						return true;
-					}
-				}
-
-				break;
-			}
-			case MessageTypes.OrderCancel:
-			{
-				lock (_syncObject)
-				{
-					if (!_connected)
-					{
-						var cancelMsg = (OrderCancelMessage)message.Clone();
-
-						if (!_pendingRegistration.TryGetAndRemove(cancelMsg.OriginalTransactionId, out var originOrderMsg))
-							_suspendedIn.Add(cancelMsg);
-						else
-						{
-							_suspendedIn.Remove(originOrderMsg);
-
-							RaiseNewOutMessage(new ExecutionMessage
-							{
-								DataTypeEx = DataType.Transactions,
-								HasOrderInfo = true,
-								OriginalTransactionId = cancelMsg.TransactionId,
-								ServerTime = CurrentTimeUtc,
-								OrderState = OrderStates.Done,
-								OrderType = originOrderMsg.OrderType,
-							});
-						}
-
-						return true;
-					}
-				}
-
-				break;
-			}
-			case MessageTypes.OrderReplace:
-			{
-				lock (_syncObject)
-				{
-					if (!_connected)
-					{
-						ProcessOrderReplaceMessage((OrderReplaceMessage)message.Clone());
-						return true;
-					}
-				}
-
-				break;
-			}
-			case MessageTypes.ProcessSuspended:
-			{
-				Message[] msgs;
-
-				lock (_syncObject)
-				{
-					msgs = _suspendedIn.CopyAndClear();
-
-					foreach (var msg in msgs)
-					{
-						if (msg is ISubscriptionMessage subscrMsg)
-							_pendingSubscriptions.RemoveByValue(subscrMsg);
-						else if (msg is OrderRegisterMessage orderMsg)
-							_pendingRegistration.RemoveByValue(orderMsg);
-					}
-				}
-
-				foreach (var msg in msgs)
-					base.OnSendInMessage(msg);
-
-				return true;
-			}
-			default:
-			{
-				switch (message.OfflineMode)
-				{
-					case MessageOfflineModes.None:
-						lock (_syncObject)
-						{
-							if (!_connected)
-							{
-								if (message is ISubscriptionMessage subscrMsg)
-									ProcessSubscriptionMessage(subscrMsg);
-								else
-									StoreMessage(message.Clone());
-
-								return true;
-							}
-						}
-
-						break;
-					case MessageOfflineModes.Ignore:
-						break;
-					case MessageOfflineModes.Cancel:
-					{
-						if (message is ISubscriptionMessage subscrMsg)
-							RaiseNewOutMessage(subscrMsg.CreateResult());
-
-						return true;
-					}
-					default:
-						throw new ArgumentOutOfRangeException(nameof(message), message.Type, LocalizedStrings.InvalidValue);
-				}
-
-				break;
-			}
+			foreach (var outMsg in toOut)
+				await RaiseNewOutMessageAsync(outMsg, cancellationToken);
 		}
 
-		return base.OnSendInMessage(message);
-	}
-
-	private void ProcessSubscriptionMessage(ISubscriptionMessage subscrMsg)
-	{
-		if (subscrMsg.IsSubscribe)
-		{
-			var clone = subscrMsg.TypedClone();
-
-			if (subscrMsg.TransactionId != 0)
-				_pendingSubscriptions.Add(subscrMsg.TransactionId, clone);
-
-			StoreMessage((Message)clone);
-		}
-		else
-		{
-			if (subscrMsg.OriginalTransactionId != 0)
-			{
-				if (_pendingSubscriptions.TryGetAndRemove(subscrMsg.OriginalTransactionId, out var originMsg))
-				{
-					_suspendedIn.Remove((Message)originMsg);
-
-					RaiseNewOutMessage(new SubscriptionResponseMessage { OriginalTransactionId = subscrMsg.TransactionId });
-					return;
-				}
-			}
-							
-			StoreMessage((Message)subscrMsg.Clone());
-		}
-	}
-
-	private void StoreMessage(Message message)
-	{
-		if (message == null)
-			throw new ArgumentNullException(nameof(message));
-
-		if (_maxMessageCount > 0 && _suspendedIn.Count == _maxMessageCount)
-			throw new InvalidOperationException(LocalizedStrings.MaxMessageCountExceed);
-
-		_suspendedIn.Add(message);
-
-		LogInfo("Message {0} stored in offline.", message);
+		if (shouldForward)
+			await base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		ConnectMessage connectMessage = null;
+		var (suppressOriginal, extraOut) = _manager.ProcessOutMessage(message);
 
-		switch (message.Type)
+		if (!suppressOriginal)
+			await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
+
+		if (extraOut.Length > 0)
 		{
-			case MessageTypes.Connect:
-			{
-				connectMessage = (ConnectMessage)message;
-				break;
-			}
-
-			case MessageTypes.Disconnect:
-			{
-				lock (_syncObject)
-					_connected = false;
-
-				break;
-			}
-
-			case MessageTypes.ConnectionLost:
-			{
-				lock (_syncObject)
-					_connected = false;
-
-				var lostMsg = (ConnectionLostMessage)message;
-
-				if (lostMsg.IsResetState)
-					return;
-
-				break;
-			}
-
-			case MessageTypes.ConnectionRestored:
-			{
-				break;
-			}
+			foreach (var extra in extraOut)
+				await base.OnInnerAdapterNewOutMessageAsync(extra, cancellationToken);
 		}
-
-		ProcessSuspendedMessage processMsg = null;
-
-		if ((connectMessage != null && connectMessage.IsOk()) || message.Type == MessageTypes.ConnectionRestored)
-		{
-			lock (_syncObject)
-			{
-				_connected = true;
-
-				processMsg = new ProcessSuspendedMessage(this);
-			}
-		}
-
-		base.OnInnerAdapterNewOutMessage(message);
-
-		if (processMsg != null)
-			base.OnInnerAdapterNewOutMessage(processMsg);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="OfflineMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new OfflineMessageAdapter(InnerAdapter.TypedClone());
+		return new OfflineMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 	}
 }

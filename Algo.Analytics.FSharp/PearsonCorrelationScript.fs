@@ -10,6 +10,8 @@ open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
 
+open FSharp.Control
+
 open StockSharp.Algo.Analytics
 open StockSharp.Algo.Storages
 open StockSharp.Algo.Candles
@@ -36,56 +38,83 @@ type PearsonCorrelationScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            // If no securities are selected, log a warning and finish
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // A list of arrays, each array containing double-precision close prices for a single security
-                let closes =
-                    securities
-                    |> Seq.choose (fun security ->
-                        if cancellationToken.IsCancellationRequested then None
+            task {
+                cancellationToken.ThrowIfCancellationRequested()
+
+                // If no securities are selected, log a warning and finish
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
+                else
+                    // Keep the timestamp with every close so gaps in different instruments do not
+                    // make unrelated candles look like a pair of observations.
+                    let closes = ResizeArray<Dictionary<DateTime, float>>()
+                    let mutable idx = 0
+                    let mutable hasMissingData = false
+
+                    for security in securities do
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        idx <- idx + 1
+                        logs.LogInfo("Processing {0} of {1}: {2}...", idx, securities.Length, security)
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+                        let pricesByTime = Dictionary<DateTime, float>()
+                        let mutable prevDate = DateOnly.MinValue
+
+                        do! candleStorage.LoadAsync(fromDate, toDate).WithEnforcedCancellation(cancellationToken)
+                            |> TaskSeq.iter (fun candle ->
+                                cancellationToken.ThrowIfCancellationRequested()
+
+                                let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                if currDate <> prevDate then
+                                    prevDate <- currDate
+                                    logs.LogInfo("  {0}...", currDate)
+                                    cancellationToken.ThrowIfCancellationRequested()
+
+                                pricesByTime.[candle.OpenTime] <- float candle.ClosePrice
+                            )
+
+                        if pricesByTime.Count = 0 then
+                            logs.LogWarning("No data for {0}", security)
+                            hasMissingData <- true
                         else
-                            let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
-                            let prices = 
-                                candleStorage.Load(fromDate, toDate) 
-                                |> Seq.map (fun c -> float c.ClosePrice)
+                            closes.Add(pricesByTime)
+
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    if not hasMissingData && closes.Count > 0 then
+                        let commonTimes =
+                            closes.[0].Keys
+                            |> Seq.filter (fun time ->
+                                closes
+                                |> Seq.skip 1
+                                |> Seq.forall (fun series -> series.ContainsKey(time)))
+                            |> Seq.sort
+                            |> Seq.toArray
+
+                        if commonTimes.Length = 0 then
+                            logs.LogWarning("The instruments have no candles at the same time.")
+                        else
+                            let pairedCloses =
+                                closes
+                                |> Seq.map (fun series ->
+                                    commonTimes
+                                    |> Array.map (fun time -> series.[time]))
+                                |> Seq.toList
+
+                            // Calculate correlation matrix
+                            let matrix = Correlation.PearsonMatrix(pairedCloses :> seq<_>)
+
+                            // Get security names for heatmap axes
+                            let ids =
+                                securities
+                                |> Seq.map (fun s -> s.ToStringId())
                                 |> Seq.toArray
-                            if prices.Length = 0 then
-                                logs.LogWarning("No data for {0}", security)
-                                None
-                            else
-                                Some prices
-                    )
-                    |> Seq.toList
 
-                // Все массивы должны быть одинаковой длины. Если какие-то длиннее,
-                // обрезаем их до минимальной длины (minLen).
-                let minLen =
-                    closes
-                    |> Seq.map (fun arr -> arr.Length)
-                    |> Seq.min
+                            // Convert matrix to 2D array for drawing
+                            let arrMatrix = matrix.ToArray()
 
-                let truncatedCloses =
-                    closes
-                    |> List.map (fun arr ->
-                      if arr.Length > minLen then arr.[0..(minLen - 1)] else arr)
-
-                // Вычисляем матрицу корреляции
-                // Correlation.PearsonMatrix принимает последовательность массивов и возвращает матрицу
-                let matrix = Correlation.PearsonMatrix(truncatedCloses :> seq<_>)
-
-                // Получаем названия инструментов для осей heatmap
-                let ids =
-                    securities
-                    |> Seq.map (fun s -> s.ToStringId())
-                    |> Seq.toArray
-
-                // Преобразуем матрицу в двумерный массив для отрисовки
-                let arrMatrix = matrix.ToArray()
-
-                // Отрисовываем результат в виде heatmap
-                panel.DrawHeatmap(ids, ids, arrMatrix)
-
-                Task.CompletedTask
+                            // Draw result as heatmap
+                            panel.DrawHeatmap(ids, ids, arrMatrix)
+            }

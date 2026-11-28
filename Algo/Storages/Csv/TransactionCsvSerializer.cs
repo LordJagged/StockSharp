@@ -11,7 +11,7 @@ namespace StockSharp.Algo.Storages.Csv;
 public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) : CsvMarketDataSerializer<ExecutionMessage>(securityId, encoding)
 {
 	/// <inheritdoc />
-	protected override void Write(CsvFileWriter writer, ExecutionMessage data, IMarketDataMetaInfo metaInfo)
+	protected override ValueTask WriteAsync(CsvFileWriter writer, ExecutionMessage data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
 		var row = new List<string>();
 		row.AddRange(data.ServerTime.WriteTime());
@@ -27,7 +27,7 @@ public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) 
 			data.OrderVolume.ToString(),
 			data.Balance.ToString(),
 			data.VisibleVolume.ToString(),
-			data.Side.To<int>().ToString(),
+			data.Side.To<int?>().ToString(),
 			data.OriginSide.To<int?>().ToString(),
 			data.OrderState.To<int?>().ToString(),
 			data.OrderType.To<int?>().ToString(),
@@ -78,9 +78,9 @@ public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) 
 			data.Leverage.To<string>(),
 		]);
 		row.AddRange(data.BuildFrom.ToCsv());
-		writer.WriteRow(row);
+		row.Add(data.MarketPrice.To<string>());
 
-		metaInfo.LastTime = data.ServerTime;
+		return writer.WriteRowAsync(row, cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -101,7 +101,7 @@ public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) 
 			OrderVolume = reader.ReadNullableDecimal(),
 			Balance = reader.ReadNullableDecimal(),
 			VisibleVolume = reader.ReadNullableDecimal(),
-			Side = reader.ReadEnum<Sides>(),
+			Side = reader.ReadNullableEnum<Sides>(),
 			OriginSide = reader.ReadNullableEnum<Sides>(),
 			OrderState = reader.ReadNullableEnum<OrderStates>(),
 			OrderType = reader.ReadNullableEnum<OrderTypes>(),
@@ -145,9 +145,7 @@ public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) 
 		var dtStr = reader.ReadString();
 
 		if (dtStr != null)
-		{
-			msg.ExpiryDate = (dtStr.ToDateTime() + reader.ReadString().ToTimeMls()).ToDateTimeOffset(TimeSpan.Parse(reader.ReadString().Remove("+"))).UtcDateTime;
-		}
+			msg.ExpiryDate = reader.ReadTime(dtStr.ToDateTime());
 		else
 			reader.Skip(2);
 
@@ -182,6 +180,9 @@ public class TransactionCsvSerializer(SecurityId securityId, Encoding encoding) 
 
 		if ((reader.ColumnCurr + 1) < reader.ColumnCount)
 			msg.BuildFrom = reader.ReadBuildFrom();
+
+		if ((reader.ColumnCurr + 1) < reader.ColumnCount)
+			msg.MarketPrice = reader.ReadNullableDecimal();
 
 		return msg;
 	}

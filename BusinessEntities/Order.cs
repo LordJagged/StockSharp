@@ -701,6 +701,12 @@ public class Order : NotifiableObject, IOrderMessage
 	public decimal? AveragePrice { get; set; }
 
 	/// <summary>
+	/// Market price at the moment of order registration (best opposite-side price).
+	/// </summary>
+	[DataMember]
+	public decimal? MarketPrice { get; set; }
+
+	/// <summary>
 	/// Yield.
 	/// </summary>
 	[DataMember]
@@ -773,6 +779,8 @@ public class Order : NotifiableObject, IOrderMessage
 		Order = 37)]
 	public int? Leverage { get; set; }
 
+	// An order always has a side; a message reporting on one need not state it.
+	Sides? IOrderMessage.Side => Side;
 	OrderStates? IOrderMessage.State => State;
 	decimal? IOrderMessage.Balance => Balance;
 	decimal? IOrderMessage.Volume => Volume;
@@ -797,6 +805,9 @@ public class Order : NotifiableObject, IOrderMessage
 
 		if (AveragePrice != null)
 			str += $" AvgPrice={AveragePrice}";
+
+		if (MarketPrice != null)
+			str += $" MktPrice={MarketPrice}";
 
 		if (MinVolume != null)
 			str += $" MinVolume={MinVolume}";

@@ -9,9 +9,11 @@ using Ecng.Reflection;
 public interface IBasketMarketDataStorageEnumerable<TMessage> : IAsyncEnumerable<TMessage>
 {
 	/// <summary>
-	/// Available message types.
+	/// Get available message types.
 	/// </summary>
-	IEnumerable<MessageTypes> DataTypes { get; }
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Available message types.</returns>
+	ValueTask<IEnumerable<MessageTypes>> GetDataTypesAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -46,7 +48,10 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 		private readonly DateTime _date;
 		private readonly CancellationToken _cancellationToken;
 		private readonly SynchronizedQueue<(ActionTypes action, IMarketDataStorage storage, long transId)> _actions = [];
+		private readonly Lock _enumsLock = new();
 		private readonly Ecng.Collections.PriorityQueue<long, (IAsyncEnumerator<Message> enu, IMarketDataStorage storage, long transId)> _enumerators = new((p1, p2) => (p1 - p2).Abs());
+
+		private bool _initialized;
 
 		public BasketMarketDataStorageEnumerator(BasketMarketDataStorage<TMessage> storage, DateTime date, CancellationToken cancellationToken)
 		{
@@ -54,21 +59,35 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 			_date = date;
 			_cancellationToken = cancellationToken;
 
-			foreach (var s in storage._innerStorages.Cache)
-			{
-				if (s.GetType().GetGenericType(typeof(InMemoryMarketDataStorage<>)) == null && !s.GetDates().Contains(date))
-					continue;
-
-				_actions.Add((ActionTypes.Add, s, storage._innerStorages.TryGetTransactionId(s)));
-			}
-
 			_storage._enumerators.Add(this);
+		}
+
+		private async ValueTask InitializeAsync()
+		{
+			if (_initialized)
+				return;
+
+			_initialized = true;
+
+			foreach (var s in _storage._innerStorages.Cache)
+			{
+				if (s.GetType().GetGenericType(typeof(InMemoryMarketDataStorage<>)) == null)
+				{
+					var dates = s.GetDatesAsync();
+					if (!await dates.ContainsAsync(_date, cancellationToken: _cancellationToken))
+						continue;
+				}
+
+				_actions.Add((ActionTypes.Add, s, _storage._innerStorages.TryGetTransactionId(s)));
+			}
 		}
 
 		public TMessage Current { get; private set; }
 
 		async ValueTask<bool> IAsyncEnumerator<TMessage>.MoveNextAsync()
 		{
+			await InitializeAsync();
+
 			while (true)
 			{
 				_cancellationToken.ThrowIfCancellationRequested();
@@ -88,7 +107,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 						if (_storage.Cache is not null)
 							storage = new CacheableMarketDataStorage(storage, _storage.Cache);
 
-						var loaded = storage.LoadAsync(_date, _cancellationToken);
+						var loaded = storage.LoadAsync(_date);
 
 						// built books slower for emulation, so this case is not real one
 						//if (!_storage.PassThroughOrderBookIncrement && loaded is IEnumerable<QuoteChangeMessage> quotes)
@@ -96,7 +115,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 						//	loaded = quotes.BuildIfNeed();
 						//}
 
-						await using var enu = loaded.GetAsyncEnumerator(_cancellationToken);
+						var enu = loaded.GetAsyncEnumerator(_cancellationToken);
 						var lastTime = Current?.GetServerTime() ?? DateTime.MinValue;
 
 						var hasValues = true;
@@ -119,7 +138,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 						// данных в хранилище нет больше последней даты
 						if (hasValues)
 						{
-							lock (_enumerators)
+							using (_enumsLock.EnterScope())
 								_enumerators.Enqueue(enu.Current.GetServerTime().Ticks, (enu, storage, action.Value.transId));
 						}
 						else
@@ -129,14 +148,14 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 					}
 					case ActionTypes.Remove:
 					{
-						lock (_enumerators)
+						using (_enumsLock.EnterScope())
 							_enumerators.RemoveWhere(p => p.Item2.storage == storage);
 
 						break;
 					}
 					case ActionTypes.Clear:
 					{
-						lock (_enumerators)
+						using (_enumsLock.EnterScope())
 							_enumerators.Clear();
 
 						break;
@@ -148,7 +167,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 
 			(long, (IAsyncEnumerator<Message> enu, IMarketDataStorage, long transId) element) item;
 
-			lock (_enumerators)
+			using (_enumsLock.EnterScope())
 			{
 				if (_enumerators.Count == 0)
 					return false;
@@ -166,7 +185,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 			{
 				var serverTime = enumerator.Current.GetServerTime().Ticks;
 
-				lock (_enumerators)
+				using (_enumsLock.EnterScope())
 					_enumerators.Enqueue(serverTime, element);
 			}
 			else
@@ -204,35 +223,38 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 		}
 	}
 
-	private sealed class BasketEnumerable : IBasketMarketDataStorageEnumerable<TMessage>
+	private sealed class BasketEnumerable(BasketMarketDataStorage<TMessage> storage, DateTime date) : IBasketMarketDataStorageEnumerable<TMessage>
 	{
-		private readonly BasketMarketDataStorage<TMessage> _storage;
-		private readonly DateTime _date;
-		private readonly CancellationToken _cancellationToken;
+		private readonly BasketMarketDataStorage<TMessage> _storage = storage ?? throw new ArgumentNullException(nameof(storage));
+		private readonly DateTime _date = date;
 
-		public BasketEnumerable(BasketMarketDataStorage<TMessage> storage, DateTime date, CancellationToken cancellationToken)
+		private IEnumerable<MessageTypes> _dataTypesCache;
+
+		public async ValueTask<IEnumerable<MessageTypes>> GetDataTypesAsync(CancellationToken cancellationToken)
 		{
-			_storage = storage ?? throw new ArgumentNullException(nameof(storage));
-			_date = date;
-			_cancellationToken = cancellationToken;
+			if (_dataTypesCache is not null)
+				return _dataTypesCache;
 
 			var dataTypes = new List<MessageTypes>();
 
-			foreach (var s in storage._innerStorages.Cache)
+			foreach (var s in _storage._innerStorages.Cache)
 			{
-				if (s.GetType().GetGenericType(typeof(InMemoryMarketDataStorage<>)) == null && !s.GetDates().Contains(date))
-					continue;
+				if (s.GetType().GetGenericType(typeof(InMemoryMarketDataStorage<>)) == null)
+				{
+					var dates = s.GetDatesAsync();
+					if (!await dates.ContainsAsync(_date, cancellationToken: cancellationToken))
+						continue;
+				}
 
 				dataTypes.Add(s.DataType.ToMessageType2());
 			}
 
-			DataTypes = [.. dataTypes];
+			_dataTypesCache = dataTypes;
+			return dataTypes;
 		}
 
-		public IEnumerable<MessageTypes> DataTypes { get; }
-
 		IAsyncEnumerator<TMessage> IAsyncEnumerable<TMessage>.GetAsyncEnumerator(CancellationToken cancellationToken)
-			=> new BasketMarketDataStorageEnumerator(_storage, _date, _cancellationToken);
+			=> new BasketMarketDataStorageEnumerator(_storage, _date, cancellationToken);
 	}
 
 	private enum ActionTypes
@@ -286,16 +308,13 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 		IMarketDataMetaInfo IMarketDataSerializer.CreateMetaInfo(DateTime date)
 			=> throw new NotSupportedException();
 
-		void IMarketDataSerializer.Serialize(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo)
+		ValueTask IMarketDataSerializer.SerializeAsync(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 			=> throw new NotSupportedException();
 
-		IEnumerable<TMessage> IMarketDataSerializer<TMessage>.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
+		IAsyncEnumerable<TMessage> IMarketDataSerializer<TMessage>.DeserializeAsync(Stream stream, IMarketDataMetaInfo metaInfo)
 			=> throw new NotSupportedException();
 
-		void IMarketDataSerializer<TMessage>.Serialize(Stream stream, IEnumerable<TMessage> data, IMarketDataMetaInfo metaInfo)
-			=> throw new NotSupportedException();
-
-		IEnumerable IMarketDataSerializer.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
+		ValueTask IMarketDataSerializer<TMessage>.SerializeAsync(Stream stream, IEnumerable<TMessage> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 			=> throw new NotSupportedException();
 	}
 
@@ -350,19 +369,25 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 	private void AddAction(ActionTypes type, IMarketDataStorage storage, long transactionId)
 		=> _enumerators.Cache.ForEach(e => e.AddAction(type, storage, transactionId));
 
-	async ValueTask<IEnumerable<DateTime>> IMarketDataStorage.GetDatesAsync(CancellationToken cancellationToken)
+	IAsyncEnumerable<DateTime> IMarketDataStorage.GetDatesAsync()
 	{
-		var dates = new HashSet<DateTime>();
+		return Impl();
 
-		foreach (var storage in _innerStorages.Cache)
+		async IAsyncEnumerable<DateTime> Impl([EnumeratorCancellation]CancellationToken cancellationToken = default)
 		{
-			var storageDates = await storage.GetDatesAsync(cancellationToken);
+			var dates = new HashSet<DateTime>();
 
-			foreach (var date in storageDates)
-				dates.Add(date);
+			foreach (var storage in _innerStorages.Cache)
+			{
+				var storageDates = storage.GetDatesAsync();
+
+				await foreach (var date in storageDates.WithEnforcedCancellation(cancellationToken))
+					dates.Add(date);
+			}
+
+			foreach (var date in dates.OrderBy())
+				yield return date;
 		}
-
-		return dates.OrderBy();
 	}
 
 	/// <inheritdoc />
@@ -387,8 +412,8 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 	
 	ValueTask IMarketDataStorage.DeleteAsync(DateTime date, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date, CancellationToken cancellationToken) => LoadAsync(date, cancellationToken);
-	IAsyncEnumerable<TMessage> IMarketDataStorage<TMessage>.LoadAsync(DateTime date, CancellationToken cancellationToken) => LoadAsync(date, cancellationToken);
+	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date) => LoadAsync(date);
+	IAsyncEnumerable<TMessage> IMarketDataStorage<TMessage>.LoadAsync(DateTime date) => LoadAsync(date);
 
 	async ValueTask<IMarketDataMetaInfo> IMarketDataStorage.GetMetaInfoAsync(DateTime date, CancellationToken cancellationToken)
 	{
@@ -396,9 +421,9 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 
 		foreach (var inner in _innerStorages.Cache)
 		{
-			var dates = await inner.GetDatesAsync(cancellationToken);
+			var dates = inner.GetDatesAsync();
 
-			if (dates.Contains(date))
+			if (await dates.ContainsAsync(date, cancellationToken: cancellationToken))
 				return await inner.GetMetaInfoAsync(date, cancellationToken);
 		}
 
@@ -413,8 +438,7 @@ public class BasketMarketDataStorage<TMessage> : Disposable, IMarketDataStorage<
 	/// To load messages from embedded storages for specified date.
 	/// </summary>
 	/// <param name="date">Date.</param>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>The messages loader.</returns>
-	public IBasketMarketDataStorageEnumerable<TMessage> LoadAsync(DateTime date, CancellationToken cancellationToken)
-		=> new BasketEnumerable(this, date, cancellationToken);
+	public IBasketMarketDataStorageEnumerable<TMessage> LoadAsync(DateTime date)
+		=> new BasketEnumerable(this, date);
 }

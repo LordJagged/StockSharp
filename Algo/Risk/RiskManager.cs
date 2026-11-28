@@ -10,14 +10,6 @@ public class RiskManager : BaseLogReceiver, IRiskManager
 	/// </summary>
 	public RiskManager()
 	{
-		_rules.Added += r => r.Parent = this;
-		_rules.Removed += r => r.Parent = null;
-		_rules.Inserted += (i, r) => r.Parent = this;
-		_rules.Clearing += () =>
-		{
-			_rules.Cache.ForEach(r => r.Parent = null);
-			return true;
-		};
 	}
 
 	private readonly CachedSynchronizedList<IRiskRule> _rules = [];
@@ -49,19 +41,37 @@ public class RiskManager : BaseLogReceiver, IRiskManager
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		Rules.Clear();
-		Rules.AddRange(storage.GetValue<SettingsStorage[]>(nameof(Rules)).Select(s => s.LoadEntire<IRiskRule>()));
+		var rules = new List<IRiskRule>();
 
-		base.Load(storage);
+		foreach (var s in storage.GetValue<SettingsStorage[]>(nameof(Rules)))
+			rules.Add(await s.LoadEntireAsync<IRiskRule>(cancellationToken));
+
+		Rules.Clear();
+		Rules.AddRange(rules);
+
+		await base.LoadAsync(storage, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		storage.SetValue(nameof(Rules), Rules.Select(r => r.SaveEntire(false)).ToArray());
+		var rules = new List<SettingsStorage>();
 
-		base.Save(storage);
+		foreach (var rule in Rules)
+			rules.Add(await rule.SaveEntireAsync(false, cancellationToken));
+
+		storage.SetValue(nameof(Rules), rules.ToArray());
+
+		await base.SaveAsync(storage, cancellationToken);
+	}
+
+	/// <inheritdoc />
+	public async ValueTask<IRiskManager> CloneAsync(CancellationToken cancellationToken)
+	{
+		var clone = new RiskManager();
+		await clone.LoadAsync(await this.SaveAsync(cancellationToken), cancellationToken);
+		return clone;
 	}
 }

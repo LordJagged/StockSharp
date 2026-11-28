@@ -5,21 +5,25 @@
 /// </summary>
 public class NormalizePriceScript : IAnalyticsScript
 {
-	Task IAnalyticsScript.Run(ILogReceiver logs, IAnalyticsPanel panel, SecurityId[] securities, DateTime from, DateTime to, IStorageRegistry storage, IMarketDataDrive drive, StorageFormats format, DataType dataType, CancellationToken cancellationToken)
+	async Task IAnalyticsScript.Run(ILogReceiver logs, IAnalyticsPanel panel, SecurityId[] securities, DateTime from, DateTime to, IStorageRegistry storage, IMarketDataDrive drive, StorageFormats format, DataType dataType, CancellationToken cancellationToken)
 	{
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (securities.Length == 0)
 		{
 			logs.LogWarning("No instruments.");
-			return Task.CompletedTask;
+			return;
 		}
 
 		var chart = panel.CreateChart<DateTime, decimal>();
 
+		var idx = 0;
 		foreach (var security in securities)
 		{
-			// stop calculation if user cancel script execution
-			if (cancellationToken.IsCancellationRequested)
-				break;
+			cancellationToken.ThrowIfCancellationRequested();
+
+			logs.LogInfo("Processing {0} of {1}: {2}...", ++idx, securities.Length, security);
+			cancellationToken.ThrowIfCancellationRequested();
 
 			var series = new Dictionary<DateTime, decimal>();
 
@@ -27,19 +31,29 @@ public class NormalizePriceScript : IAnalyticsScript
 			var candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format);
 
 			decimal? firstClose = null;
+			var prevDate = default(DateOnly);
 
-			foreach (var candle in candleStorage.Load(from, to))
+			await foreach (var candle in candleStorage.LoadAsync(from, to).WithCancellation(cancellationToken))
 			{
+				cancellationToken.ThrowIfCancellationRequested();
+
+				var currDate = DateOnly.FromDateTime(candle.OpenTime.Date);
+				if (currDate != prevDate)
+				{
+					prevDate = currDate;
+					logs.LogInfo("  {0}...", currDate);
+					cancellationToken.ThrowIfCancellationRequested();
+				}
+
 				firstClose ??= candle.ClosePrice;
 
 				// normalize close prices by dividing on first close
-				series[candle.OpenTime] = candle.ClosePrice / firstClose.Value;
+				if (firstClose.Value != 0)
+					series[candle.OpenTime] = candle.ClosePrice / firstClose.Value;
 			}
 
 			// draw series on chart
 			chart.Append(security.ToStringId(), series.Keys, series.Values);
 		}
-
-		return Task.CompletedTask;
 	}
 }

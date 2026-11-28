@@ -6,12 +6,12 @@
 /// </summary>
 public class Chart3DScript : IAnalyticsScript
 {
-	Task IAnalyticsScript.Run(ILogReceiver logs, IAnalyticsPanel panel, SecurityId[] securities, DateTime from, DateTime to, IStorageRegistry storage, IMarketDataDrive drive, StorageFormats format, DataType dataType, CancellationToken cancellationToken)
+	async Task IAnalyticsScript.Run(ILogReceiver logs, IAnalyticsPanel panel, SecurityId[] securities, DateTime from, DateTime to, IStorageRegistry storage, IMarketDataDrive drive, StorageFormats format, DataType dataType, CancellationToken cancellationToken)
 	{
 		if (securities.Length == 0)
 		{
 			logs.LogWarning("No instruments.");
-			return Task.CompletedTask;
+			return;
 		}
 
 		var x = new List<string>();
@@ -31,6 +31,8 @@ public class Chart3DScript : IAnalyticsScript
 
 			var security = securities[i];
 
+			logs.LogInfo("Processing {0} of {1}: {2}...", i + 1, securities.Length, security);
+
 			// fill X labels
 			x.Add(security.ToStringId());
 
@@ -38,18 +40,34 @@ public class Chart3DScript : IAnalyticsScript
 			var candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format);
 
 			// get available dates for the specified period
-			var dates = candleStorage.GetDates(from, to).ToArray();
+			var dates = await candleStorage.GetDatesAsync(from, to).ToArrayAsync(cancellationToken);
 
 			if (dates.Length == 0)
 			{
 				logs.LogWarning("no data");
-				return Task.CompletedTask;
+				return;
 			}
 
 			// grouping candles by opening time (time part only) with 1 hour truncating
-			var byHours = candleStorage.Load(from, to)
-				.GroupBy(c => c.OpenTime.TimeOfDay.Truncate(TimeSpan.FromHours(1)))
-				.ToDictionary(g => g.Key.Hours, g => g.Sum(c => c.TotalVolume));
+			var byHours = new Dictionary<int, decimal>();
+			var prevDate = default(DateOnly);
+
+			await foreach (var candle in candleStorage.LoadAsync(from, to).WithCancellation(cancellationToken))
+			{
+				var currDate = DateOnly.FromDateTime(candle.OpenTime.Date);
+				if (currDate != prevDate)
+				{
+					prevDate = currDate;
+					logs.LogInfo("  {0}...", currDate);
+				}
+
+				var hour = candle.OpenTime.TimeOfDay.Truncate(TimeSpan.FromHours(1)).Hours;
+
+				if (byHours.TryGetValue(hour, out var volume))
+					byHours[hour] = volume + candle.TotalVolume;
+				else
+					byHours[hour] = candle.TotalVolume;
+			}
 
 			// fill Z values
 			foreach (var pair in byHours)
@@ -57,7 +75,5 @@ public class Chart3DScript : IAnalyticsScript
 		}
 
 		panel.Draw3D(x, y, z, "Instruments", "Hours", "Volume");
-
-		return Task.CompletedTask;
 	}
 }

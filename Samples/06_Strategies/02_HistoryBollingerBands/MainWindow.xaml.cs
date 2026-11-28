@@ -49,7 +49,12 @@ public partial class MainWindow
 		CandleDataTypeEdit.DataType = TimeSpan.FromMinutes(5).TimeFrame();
 	}
 
-	private void Start_Click(object sender, RoutedEventArgs e)
+	private void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
+	private async void Start_Click(object sender, RoutedEventArgs e)
 	{
 		_security = new Security
 		{
@@ -59,7 +64,7 @@ public partial class MainWindow
 		_portfolio = new Portfolio {Name = "test account", BeginValue = 100000000};
 		var storageRegistry = new StorageRegistry
 		{
-			DefaultDrive = new LocalMarketDataDrive(_pathHistory),
+			DefaultDrive = new LocalMarketDataDrive(Paths.FileSystem, _pathHistory),
 		};
 
 		_connector = new HistoryEmulationConnector([_security], [_portfolio])
@@ -107,15 +112,15 @@ public partial class MainWindow
 
 		StatisticParameterGrid.Parameters.AddRange(_strategy.StatisticManager.Parameters);
 
-		_strategy.Start();
+		await _strategy.StartAsync();
 
 		_connector.Connect();
-		_connector.SendInMessage(new CommissionRuleMessage
+		await _connector.SendInMessageAsync(new CommissionRuleMessage
 		{
 			Rule = new CommissionTradeRule {Value = 0.01m}
-		});
+		}, default);
 
-		_connector.Start();
+		await _connector.StartAsync();
 	}
 
 	private void InitPnLChart()

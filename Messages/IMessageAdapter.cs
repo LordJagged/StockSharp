@@ -5,8 +5,15 @@ using System.Security;
 /// <summary>
 /// Base message adapter interface which convert messages <see cref="Message"/> to native commands and back.
 /// </summary>
-public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
+public interface IMessageAdapter : IMessageTransport, IAsyncPersistable, ILogReceiver
 {
+	/// <summary>
+	/// Create a copy of the adapter.
+	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Copy.</returns>
+	ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken);
+
 	/// <summary>
 	/// Transaction id generator.
 	/// </summary>
@@ -34,7 +41,7 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	/// <param name="from">Start date for request. If <see langword="null"/>, then all available messages will be returned.</param>
 	/// <param name="to">End date for request. If <see langword="null"/>, then all available messages will be returned.</param>
 	/// <returns>Supported by adapter market data types.</returns>
-	IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId = default, DateTime? from = default, DateTime? to = default);
+	IAsyncEnumerable<DataType> GetSupportedMarketDataTypesAsync(SecurityId securityId = default, DateTime? from = default, DateTime? to = default);
 
 	/// <summary>
 	/// Possible options for candles building.
@@ -96,19 +103,9 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	bool IsSupportCandlesPriceLevels(MarketDataMessage subscription);
 
 	/// <summary>
-	/// Support partial downloading.
-	/// </summary>
-	bool IsSupportPartialDownloading { get; }
-
-	/// <summary>
 	/// Message adapter categories.
 	/// </summary>
 	MessageAdapterCategories Categories { get; }
-
-	/// <summary>
-	/// Names of extended security fields in <see cref="SecurityMessage"/>.
-	/// </summary>
-	IEnumerable<Tuple<string, Type>> SecurityExtendedFields { get; }
 
 	/// <summary>
 	/// Available options for <see cref="MarketDataMessage.MaxDepth"/>.
@@ -149,7 +146,7 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	/// <summary>
 	/// Start sending <see cref="TimeMessage"/> before connection established.
 	/// </summary>
-	bool HeartbeatBeforConnect { get; }
+	bool HeartbeatBeforeConnect { get; }
 
 	/// <summary>
 	/// Icon.
@@ -188,27 +185,27 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	bool ExtraSetup { get; }
 
 	/// <summary>
+	/// Gets the timeout to wait for a graceful disconnect.
+	/// </summary>
+	TimeSpan DisconnectTimeout { get; }
+
+	/// <summary>
+	/// Gets or sets the maximum number of parallel (non-control) messages that can be processed.
+	/// Must be greater than or equal to1.
+	/// </summary>
+	int MaxParallelMessages { get; set; }
+
+	/// <summary>
+	/// Gets or sets the delay applied between faulted iterations.
+	/// </summary>
+	TimeSpan FaultDelay { get; set; }
+
+	/// <summary>
 	/// Create market depth builder.
 	/// </summary>
 	/// <param name="securityId">Security ID.</param>
 	/// <returns>Order log to market depth builder.</returns>
 	IOrderLogMarketDepthBuilder CreateOrderLogMarketDepthBuilder(SecurityId securityId);
-
-	/// <summary>
-	/// Get maximum size step allowed for historical download.
-	/// </summary>
-	/// <param name="securityId"><see cref="SecurityId"/></param>
-	/// <param name="dataType">Data type info.</param>
-	/// <param name="iterationInterval">Interval between iterations.</param>
-	/// <returns>Step.</returns>
-	TimeSpan GetHistoryStepSize(SecurityId securityId, DataType dataType, out TimeSpan iterationInterval);
-
-	/// <summary>
-	/// Get maximum possible items count per single subscription request.
-	/// </summary>
-	/// <param name="dataType">Data type info.</param>
-	/// <returns>Max items count.</returns>
-	int? GetMaxCount(DataType dataType);
 
 	/// <summary>
 	/// Is for the specified <paramref name="dataType"/> all securities downloading enabled.
@@ -225,12 +222,12 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	bool IsSecurityRequired(DataType dataType);
 
 	/// <summary>
-	/// Use channels for in and out messages.
+	/// Use channels for in messages.
 	/// </summary>
 	bool UseInChannel { get; }
 
 	/// <summary>
-	/// Use channels for in and out messages.
+	/// Use channels for out messages.
 	/// </summary>
 	bool UseOutChannel { get; }
 
@@ -250,10 +247,11 @@ public interface IMessageAdapter : IMessageChannel, IPersistable, ILogReceiver
 	TimeSpan? LookupTimeout { get; }
 
 	/// <summary>
-	/// Send outgoing message and raise <see cref="IMessageChannel.NewOutMessage"/> event.
+	/// Send outgoing message and raise <see cref="IMessageTransport.NewOutMessageAsync"/> event.
 	/// </summary>
 	/// <param name="message">Message.</param>
-	void SendOutMessage(Message message);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask SendOutMessageAsync(Message message, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -322,6 +320,17 @@ public interface IDemoAdapter
 }
 
 /// <summary>
+/// Message adapter, provided <see cref="IsBinaryEnabled"/> property.
+/// </summary>
+public interface IBinaryAdapter
+{
+	/// <summary>
+	/// Enable binary mode.
+	/// </summary>
+	bool IsBinaryEnabled { get; set; }
+}
+
+/// <summary>
 /// Message adapter, provided <see cref="Address"/> property.
 /// </summary>
 /// <typeparam name="TAddress">Address type.</typeparam>
@@ -349,13 +358,3 @@ public interface ISenderTargetAdapter
 	string TargetCompId { get; set; }
 }
 
-/// <summary>
-/// Message adapter, provided <see cref="IsBinaryEnabled"/> property.
-/// </summary>
-public interface IBinaryAdapter
-{
-	/// <summary>
-	/// Enable binary mode.
-	/// </summary>
-	bool IsBinaryEnabled { get; set; }
-}

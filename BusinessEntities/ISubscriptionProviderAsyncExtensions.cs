@@ -1,9 +1,7 @@
 namespace StockSharp.BusinessEntities;
 
-using System.Threading;
-using System.Threading.Tasks;
-using System.Threading.Channels;
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 
 /// <summary>
 /// Async extensions for <see cref="ISubscriptionProvider"/>.
@@ -12,23 +10,31 @@ public static class ISubscriptionProviderAsyncExtensions
 {
 	/// <summary>
 	/// Subscribe and get an async stream of incoming data of type <typeparamref name="T"/> for the specified <paramref name="subscription"/>.
-	/// Enumeration can be canceled via <paramref name="cancellationToken"/>, which triggers <see cref="ISubscriptionProvider.UnSubscribe(Subscription)"/>.
+	/// Use <c>.WithCancellation(token)</c> to cancel, which triggers <see cref="ISubscriptionProvider.UnSubscribe(Subscription)"/>.
 	/// The stream completes when the subscription stops or fails.
 	/// </summary>
 	/// <param name="provider">Subscription provider.</param>
 	/// <param name="subscription">Target subscription.</param>
-	/// <param name="cancellationToken">Cancellation token controlling the stream and lifetime of the subscription.</param>
 	/// <returns>Async stream of incoming data objects for the given subscription filtered to <typeparamref name="T"/>.</returns>
-	public static async IAsyncEnumerable<T> SubscribeAsync<T>(
+	public static IAsyncEnumerable<T> SubscribeAsync<T>(
 		this ISubscriptionProvider provider,
-		Subscription subscription,
-		[EnumeratorCancellation]CancellationToken cancellationToken)
+		Subscription subscription)
 	{
 		if (provider is null)
 			throw new ArgumentNullException(nameof(provider));
-
 		if (subscription is null)
 			throw new ArgumentNullException(nameof(subscription));
+
+		return SubscribeAsyncImpl<T>(provider, subscription);
+	}
+
+	private static async IAsyncEnumerable<T> SubscribeAsyncImpl<T>(
+		ISubscriptionProvider provider,
+		Subscription subscription,
+		[EnumeratorCancellation] CancellationToken cancellationToken = default)
+	{
+		if (cancellationToken.IsCancellationRequested)
+			yield break;
 
 		var channel = Channel.CreateUnbounded<T>(new UnboundedChannelOptions
 		{
@@ -57,32 +63,31 @@ public static class ISubscriptionProviderAsyncExtensions
 		provider.SubscriptionFailed += OnFailed;
 		provider.SubscriptionStopped += OnStopped;
 
-		using var ctr = cancellationToken.Register(() =>
-		{
-			try { provider.UnSubscribe(subscription); }
-			catch { /* ignore */ }
-			finally { channel.Writer.TryComplete(); }
-		});
+		using var ctr = cancellationToken.Register(() => channel.Writer.TryComplete());
 
 		try
 		{
 			provider.Subscribe(subscription);
 
-			while (!cancellationToken.IsCancellationRequested)
+			await using var enumerator = channel.Reader.ReadAllAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+
+			while (true)
 			{
+				bool hasNext;
+
 				try
 				{
-					if (!await channel.Reader.WaitToReadAsync(cancellationToken).NoWait())
-						yield break;
+					hasNext = await enumerator.MoveNextAsync();
 				}
-				catch (Exception)
+				catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
 				{
-					if (!cancellationToken.IsCancellationRequested)
-						throw;
+					break;
 				}
 
-				while (channel.Reader.TryRead(out var item))
-					yield return item;
+				if (!hasNext)
+					break;
+
+				yield return enumerator.Current;
 			}
 		}
 		finally
@@ -90,6 +95,15 @@ public static class ISubscriptionProviderAsyncExtensions
 			provider.SubscriptionReceived -= OnReceived;
 			provider.SubscriptionFailed -= OnFailed;
 			provider.SubscriptionStopped -= OnStopped;
+
+			// Stop the live subscription on cancellation so the unsubscribe reaches the adapter. The
+			// cancellation callback alone is not reliable: the enumerator can unwind on the token before
+			// the registered callback runs, so issue the unsubscribe from the finally that always runs.
+			if (cancellationToken.IsCancellationRequested)
+			{
+				try { provider.UnSubscribe(subscription); }
+				catch { /* ignore */ }
+			}
 		}
 	}
 
@@ -152,7 +166,7 @@ public static class ISubscriptionProviderAsyncExtensions
 
 			await stoppedTcs.Task.NoWait();
 		}
-		catch (Exception)
+		catch
 		{
 			if (!cancellationToken.IsCancellationRequested)
 				throw;

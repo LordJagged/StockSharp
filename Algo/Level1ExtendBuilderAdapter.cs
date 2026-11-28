@@ -23,17 +23,17 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 		public SubscriptionStates State { get; set; }
 	}
 
-	private readonly SyncObject _syncObject = new();
+	private readonly Lock _syncObject = new();
 	private readonly Dictionary<long, Level1Info> _level1Subscriptions = [];
 
 	/// <inheritdoc />
-	public override bool SendInMessage(Message message)
+	public override ValueTask SendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
 			case MessageTypes.Reset:
 			{
-				lock (_syncObject)
+				using (_syncObject.EnterScope())
 					_level1Subscriptions.Clear();
 				
 				break;
@@ -60,7 +60,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 					mdMsg.DataType2 = mdMsg.BuildFrom ?? DataType.MarketDepth;
 					mdMsg.BuildFrom = null;
 
-					lock (_syncObject)
+					using (_syncObject.EnterScope())
 						_level1Subscriptions.Add(transId, new Level1Info(mdMsg.TypedClone()));
 					
 					message = mdMsg;
@@ -70,7 +70,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 				{
 					var id = mdMsg.OriginalTransactionId;
 
-					lock (_syncObject)
+					using (_syncObject.EnterScope())
 					{
 						if (_level1Subscriptions.TryGetAndRemove(id, out var info))
 							info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Stopped, id, this);
@@ -81,10 +81,10 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 			}
 		}
 
-		return base.SendInMessage(message);
+		return base.SendInMessageAsync(message, cancellationToken);
 	}
 
-	private TMessage TryConvert<TMessage>(TMessage subscrMsg, DataType dataType, Func<TMessage, Level1ChangeMessage> convert)
+	private async ValueTask<TMessage> TryConvertAsync<TMessage>(TMessage subscrMsg, DataType dataType, Func<TMessage, Level1ChangeMessage> convert, CancellationToken cancellationToken)
 		where TMessage : ISubscriptionIdMessage
 	{
 		if (subscrMsg is null)
@@ -93,7 +93,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 		List<long> subscriptions = null;
 		List<long> leftSubscriptions = null;
 
-		lock (_syncObject)
+		using (_syncObject.EnterScope())
 		{
 			if (_level1Subscriptions.Count == 0)
 				return subscrMsg;
@@ -119,7 +119,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 
 		var level1 = convert(subscrMsg);
 		level1.SetSubscriptionIds([.. subscriptions]);
-		base.OnInnerAdapterNewOutMessage(level1);
+		await base.OnInnerAdapterNewOutMessageAsync(level1, cancellationToken);
 
 		if (leftSubscriptions == null)
 			return default;
@@ -129,7 +129,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -138,7 +138,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 				var responseMsg = (SubscriptionResponseMessage)message;
 				var id = responseMsg.OriginalTransactionId;
 
-				lock (_syncObject)
+				using (_syncObject.EnterScope())
 				{
 					if (!_level1Subscriptions.TryGetValue(id, out var info))
 						break;
@@ -159,7 +159,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 			{
 				var id = ((SubscriptionFinishedMessage)message).OriginalTransactionId;
 
-				lock (_syncObject)
+				using (_syncObject.EnterScope())
 				{
 					if (_level1Subscriptions.TryGetAndRemove(id, out var info))
 						info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Finished, id, this);
@@ -172,12 +172,12 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 			{
 				var id = ((SubscriptionOnlineMessage)message).OriginalTransactionId;
 
-				lock (_syncObject)
+				using (_syncObject.EnterScope())
 				{
 					if (_level1Subscriptions.TryGetValue(id, out var info))
 						info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Online, id, this);
 				}
-				
+
 				break;
 			}
 
@@ -185,7 +185,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 			//{
 			//	var level1Msg = (Level1ChangeMessage)message;
 
-			//	lock (_syncObject)
+			//	using (_syncObject.EnterScope())
 			//	{
 			//		if (_level1Subscriptions.Count == 0)
 			//			break;
@@ -237,7 +237,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 				if (quotesMsg.State != null)
 					break;
 
-				message = TryConvert(quotesMsg, DataType.MarketDepth, Extensions.ToLevel1);
+				message = await TryConvertAsync(quotesMsg, DataType.MarketDepth, Extensions.ToLevel1, cancellationToken);
 				break;
 			}
 
@@ -248,7 +248,7 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 				if (execMsg.DataType != DataType.Ticks)
 					break;
 
-				message = TryConvert(execMsg, DataType.Ticks, Extensions.ToLevel1);
+				message = await TryConvertAsync(execMsg, DataType.Ticks, Extensions.ToLevel1, cancellationToken);
 				break;
 			}
 
@@ -256,18 +256,20 @@ public class Level1ExtendBuilderAdapter(IMessageAdapter innerAdapter) : MessageA
 			{
 				var candleMsg = (TimeFrameCandleMessage)message;
 
-				message = TryConvert(candleMsg, DataType.CandleTimeFrame, Extensions.ToLevel1);
+				message = await TryConvertAsync(candleMsg, candleMsg.DataType, Extensions.ToLevel1, cancellationToken);
 				break;
 			}
 		}
 
 		if (message != null)
-			base.OnInnerAdapterNewOutMessage(message);
+			await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="Level1ExtendBuilderAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone() => new Level1ExtendBuilderAdapter(InnerAdapter.TypedClone());
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
+		=> new Level1ExtendBuilderAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 }

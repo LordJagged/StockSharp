@@ -5,7 +5,7 @@ using System.Runtime.CompilerServices;
 /// <summary>
 /// The base adapter converts messages <see cref="Message"/> to the command of the trading system and back.
 /// </summary>
-public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotifyPropertyChanged
+public abstract partial class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotifyPropertyChanged
 {
 	/// <summary>
 	/// Initialize <see cref="MessageAdapter"/>.
@@ -109,8 +109,8 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	}
 
 	/// <inheritdoc />
-	public virtual IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId, DateTime? from, DateTime? to)
-		=> SupportedMarketDataTypes;
+	public virtual IAsyncEnumerable<DataType> GetSupportedMarketDataTypesAsync(SecurityId securityId, DateTime? from, DateTime? to)
+		=> SupportedMarketDataTypes.ToAsyncEnumerable();
 
 	/// <inheritdoc />
 	[Browsable(false)]
@@ -165,10 +165,6 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 
 	/// <inheritdoc />
 	[Browsable(false)]
-	public virtual bool IsSupportPartialDownloading => true;
-
-	/// <inheritdoc />
-	[Browsable(false)]
 	public virtual MessageAdapterCategories Categories { get; }
 
 	/// <inheritdoc />
@@ -186,10 +182,6 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	/// </summary>
 	[Browsable(false)]
 	public virtual string FeatureName => string.Empty;
-
-	/// <inheritdoc />
-	[Browsable(false)]
-	public virtual IEnumerable<Tuple<string, Type>> SecurityExtendedFields { get; } = [];
 
 	/// <inheritdoc />
 	[Browsable(false)]
@@ -215,7 +207,7 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 
 	/// <inheritdoc />
 	[Browsable(false)]
-	public virtual bool HeartbeatBeforConnect => false;
+	public virtual bool HeartbeatBeforeConnect => false;
 
 	/// <inheritdoc />
 	[Browsable(false)]
@@ -265,39 +257,83 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	public virtual bool ExtraSetup => false;
 
 	/// <inheritdoc />
-	public event Action<Message> NewOutMessage;
+	[Browsable(false)]
+	public virtual bool UseInChannel => true;
 
-	ChannelStates IMessageChannel.State => ChannelStates.Started;
+	/// <inheritdoc />
+	[Browsable(false)]
+	public virtual bool UseOutChannel => true;
 
-	void IMessageChannel.Open()
+	private Func<Message, CancellationToken, ValueTask> _newOutMessageAsync;
+
+	/// <inheritdoc />
+	public event Func<Message, CancellationToken, ValueTask> NewOutMessageAsync
 	{
-	}
-
-	void IMessageChannel.Close()
-	{
-	}
-
-	void IMessageChannel.Suspend()
-	{
-	}
-
-	void IMessageChannel.Resume()
-	{
-	}
-
-	void IMessageChannel.Clear()
-	{
-	}
-
-	event Action IMessageChannel.StateChanged
-	{
-		add { }
-		remove { }
+		add => _newOutMessageAsync += value;
+		remove => _newOutMessageAsync -= value;
 	}
 
 	/// <inheritdoc />
 	[Browsable(false)]
 	public virtual string[] AssociatedBoards => [];
+
+	/// <inheritdoc />
+	[Browsable(false)]
+	public virtual TimeSpan DisconnectTimeout { get; } = TimeSpan.FromSeconds(5);
+
+	private int _maxParallelMessages = 5;
+
+	/// <inheritdoc />
+	[Display(
+		ResourceType = typeof(LocalizedStrings),
+		Name = LocalizedStrings.ParallelKey,
+		Description = LocalizedStrings.ParallelDescKey,
+		GroupName = LocalizedStrings.AdaptersKey,
+		Order = 310)]
+	public int MaxParallelMessages
+	{
+		get => _maxParallelMessages;
+		set
+		{
+			if (value < 1)
+				throw new ArgumentOutOfRangeException(nameof(value), value, LocalizedStrings.InvalidValue);
+
+			_maxParallelMessages = value;
+		}
+	}
+
+	private TimeSpan _faultDelay = TimeSpan.FromSeconds(2);
+
+	/// <inheritdoc />
+	[Display(
+		ResourceType = typeof(LocalizedStrings),
+		Name = LocalizedStrings.FaultDelayKey,
+		Description = LocalizedStrings.FaultDelayDescKey,
+		GroupName = LocalizedStrings.AdaptersKey,
+		Order = 310)]
+	public TimeSpan FaultDelay
+	{
+		get => _faultDelay;
+		set
+		{
+			if (value < TimeSpan.Zero)
+				throw new ArgumentOutOfRangeException(nameof(value), value, LocalizedStrings.InvalidValue);
+
+			_faultDelay = value;
+		}
+	}
+
+	private IFileSystem _fileSystem = Extensions.DefaultFileSystem;
+
+	/// <summary>
+	/// <see cref="IFileSystem"/>
+	/// </summary>
+	[Browsable(false)]
+	public IFileSystem FileSystem
+	{
+		get => _fileSystem;
+		set => _fileSystem = value ?? throw new ArgumentNullException(nameof(value));
+	}
 
 	/// <summary>
 	/// Validate the specified security id is supported by the adapter and subscription can be done.
@@ -318,19 +354,16 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	}
 
 	/// <inheritdoc />
-	public bool SendInMessage(Message message)
+	public virtual async ValueTask SendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		if (message.Type == MessageTypes.Connect)
+		if (message.Type == MessageTypes.Connect && !Platform.IsCompatible())
 		{
-			if (!Platform.IsCompatible())
+			await SendOutMessageAsync(new ConnectMessage
 			{
-				SendOutMessage(new ConnectMessage
-				{
-					Error = new InvalidOperationException(LocalizedStrings.BitSystemIncompatible.Put(GetType().Name, Platform))
-				});
+				Error = new InvalidOperationException(LocalizedStrings.BitSystemIncompatible.Put(GetType().Name, Platform))
+			}, cancellationToken);
 
-				return true;
-			}
+			return;
 		}
 
 		InitMessageLocalTime(message);
@@ -345,12 +378,12 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 				if (!ValidateSecurityId(secId))
 				{
 					var boardCode = AssociatedBoards.First();
-					SendOutMessage(mdMsg.TransactionId.CreateSubscriptionResponse(new NotSupportedException(LocalizedStrings.WrongSecurityBoard.Put(secId, boardCode, $"{secId.SecurityCode}@{boardCode}"))));
-					return false;
+					await SendOutMessageAsync(mdMsg.TransactionId.CreateSubscriptionResponse(new NotSupportedException(LocalizedStrings.WrongSecurityBoard.Put(secId, boardCode, $"{secId.SecurityCode}@{boardCode}"))), cancellationToken);
+					return;
 				}
 			}
 
-			var result = OnSendInMessage(message);
+			await OnSendInMessageAsync(message, cancellationToken);
 
 			if (IsAutoReplyOnTransactonalUnsubscription)
 			{
@@ -362,31 +395,220 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 						var subscrMsg = (ISubscriptionMessage)message;
 
 						if (!subscrMsg.IsSubscribe)
-							SendOutMessage(new SubscriptionResponseMessage { OriginalTransactionId = subscrMsg.TransactionId });
+							await SendOutMessageAsync(new SubscriptionResponseMessage { OriginalTransactionId = subscrMsg.TransactionId }, cancellationToken);
 
 						break;
 					}
 				}
 			}
-
-			return result;
+		}
+		catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+		{
+			// The caller gave up on what it asked for - a disconnect ends a lookup still under way - so nothing failed.
 		}
 		catch (Exception ex)
 		{
-			SendOutMessage(message.CreateErrorResponse(ex, this));
-			return false;
+			await SendOutMessageAsync(message.CreateErrorResponse(ex, this), cancellationToken);
 		}
 	}
 
 	/// <summary>
-	/// Send message.
+	/// Send in message handler.
 	/// </summary>
-	/// <param name="message">Message.</param>
-	/// <returns><see langword="true"/> if the specified message was processed successfully, otherwise, <see langword="false"/>.</returns>
-	protected abstract bool OnSendInMessage(Message message);
+	/// <param name="message"><see cref="Message"/></param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="ValueTask"/></returns>
+	protected virtual ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
+	{
+		return message.Type switch
+		{
+			MessageTypes.Connect => ConnectAsync((ConnectMessage)message, cancellationToken),
+			MessageTypes.Disconnect => DisconnectAsync((DisconnectMessage)message, cancellationToken),
+			MessageTypes.Reset => ResetAsync((ResetMessage)message, cancellationToken),
+			MessageTypes.ChangePassword => ChangePasswordAsync((ChangePasswordMessage)message, cancellationToken),
+			MessageTypes.SecurityLookup => SecurityLookupAsync((SecurityLookupMessage)message, cancellationToken),
+			MessageTypes.PortfolioLookup => PortfolioLookupAsync((PortfolioLookupMessage)message, cancellationToken),
+			MessageTypes.BoardLookup => BoardLookupAsync((BoardLookupMessage)message, cancellationToken),
+			MessageTypes.OrderStatus => OrderStatusAsync((OrderStatusMessage)message, cancellationToken),
+			MessageTypes.OrderRegister => RegisterOrderAsync((OrderRegisterMessage)message, cancellationToken),
+			MessageTypes.OrderReplace => ReplaceOrderAsync((OrderReplaceMessage)message, cancellationToken),
+			MessageTypes.OrderCancel => CancelOrderAsync((OrderCancelMessage)message, cancellationToken),
+			MessageTypes.OrderGroupCancel => CancelOrderGroupAsync((OrderGroupCancelMessage)message, cancellationToken),
+			MessageTypes.Time => TimeAsync((TimeMessage)message, cancellationToken),
+			MessageTypes.MarketData => MarketDataAsync((MarketDataMessage)message, cancellationToken),
+			_ => throw SubscriptionResponseMessage.NotSupported,
+		};
+	}
 
 	/// <inheritdoc />
-	public virtual void SendOutMessage(Message message)
+	protected virtual ValueTask ConnectAsync(ConnectMessage connectMsg, CancellationToken cancellationToken)
+	{
+		return SendOutMessageAsync(new ConnectMessage(), cancellationToken);
+	}
+
+	/// <inheritdoc />
+	protected virtual ValueTask DisconnectAsync(DisconnectMessage disconnectMsg, CancellationToken cancellationToken)
+	{
+		return SendOutMessageAsync(new DisconnectMessage(), cancellationToken);
+	}
+
+	/// <inheritdoc />
+	protected virtual ValueTask ResetAsync(ResetMessage resetMsg, CancellationToken cancellationToken)
+	{
+		return SendOutMessageAsync(new ResetMessage(), cancellationToken);
+	}
+
+	/// <inheritdoc />
+	protected virtual ValueTask ChangePasswordAsync(ChangePasswordMessage pwdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask SecurityLookupAsync(SecurityLookupMessage lookupMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask PortfolioLookupAsync(PortfolioLookupMessage lookupMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask BoardLookupAsync(BoardLookupMessage lookupMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask OrderStatusAsync(OrderStatusMessage statusMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask RegisterOrderAsync(OrderRegisterMessage regMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask ReplaceOrderAsync(OrderReplaceMessage replaceMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask CancelOrderAsync(OrderCancelMessage cancelMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask CancelOrderGroupAsync(OrderGroupCancelMessage cancelMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual ValueTask TimeAsync(TimeMessage timeMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	protected virtual async ValueTask MarketDataAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+	{
+		if (mdMsg.IsSubscribe)
+		{
+			var now = CurrentTime;
+
+			var from = mdMsg.From;
+			var to = mdMsg.To;
+
+			if ((from > now && mdMsg.IsHistoryOnly()) || from > to)
+			{
+				await SendSubscriptionResultAsync(mdMsg, cancellationToken);
+				return;
+			}
+		}
+
+		var dataType = mdMsg.DataType2;
+
+		var task =
+				dataType == DataType.News 		? OnNewsSubscriptionAsync(mdMsg, cancellationToken)
+			: dataType == DataType.Level1 		? OnLevel1SubscriptionAsync(mdMsg, cancellationToken)
+			: dataType == DataType.Ticks 		? OnTicksSubscriptionAsync(mdMsg, cancellationToken)
+			: dataType == DataType.MarketDepth 	? OnMarketDepthSubscriptionAsync(mdMsg, cancellationToken)
+			: dataType == DataType.OrderLog 	? OnOrderLogSubscriptionAsync(mdMsg, cancellationToken)
+			: dataType.IsTFCandles 				? OnTFCandlesSubscriptionAsync(mdMsg, cancellationToken)
+			: dataType.IsCandles 				? OnCandlesSubscriptionAsync(mdMsg, cancellationToken)
+			: throw SubscriptionResponseMessage.NotSupported;
+
+		await task;
+	}
+
+	/// <summary>
+	/// Handles subscription request for news data.
+	/// Override to provide implementation for news subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnNewsSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for level1 data.
+	/// Override to provide implementation for level1 subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnLevel1SubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for ticks data.
+	/// Override to provide implementation for ticks subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnTicksSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for market depth data.
+	/// Override to provide implementation for market depth subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnMarketDepthSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for order log (trades/transactions) data.
+	/// Override to provide implementation for order log subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnOrderLogSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for time-frame candles (TF candles) data.
+	/// Override to provide implementation for TF candles subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnTFCandlesSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <summary>
+	/// Handles subscription request for candles data.
+	/// Override to provide implementation for candles subscription processing.
+	/// The default implementation throws <see cref="SubscriptionResponseMessage.NotSupported"/>.
+	/// </summary>
+	/// <param name="mdMsg">Market data subscription message.</param>
+	/// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
+	/// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+	protected virtual ValueTask OnCandlesSubscriptionAsync(MarketDataMessage mdMsg, CancellationToken cancellationToken)
+		=> throw SubscriptionResponseMessage.NotSupported;
+
+	/// <inheritdoc />
+	public virtual ValueTask SendOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		//// do not process empty change msgs
 		//if (!message.IsBack)
@@ -404,7 +626,7 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 		if (message is DataTypeInfoMessage dtim && dtim.FileDataType is DataType dt && dt.IsMarketData)
 			this.AddSupportedMarketDataType(dt);
 
-		NewOutMessage?.Invoke(message);
+		return _newOutMessageAsync.InvokeAsync(message, cancellationToken);
 	}
 
 	/// <summary>
@@ -418,134 +640,115 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 		switch (message)
 		{
 			case PositionChangeMessage posMsg when posMsg.ServerTime == default:
-				posMsg.ServerTime = CurrentTimeUtc;
+				posMsg.ServerTime = CurrentTime;
 				break;
 			case ExecutionMessage execMsg when execMsg.DataType == DataType.Transactions && execMsg.ServerTime == default:
-				execMsg.ServerTime = CurrentTimeUtc;
+				execMsg.ServerTime = CurrentTime;
 				break;
 		}
 	}
 
 	/// <summary>
-	/// Send to <see cref="SendOutMessage"/> disconnect message.
+	/// Send to <see cref="SendOutMessageAsync"/> disconnect message.
 	/// </summary>
 	/// <param name="expected">Is disconnect expected.</param>
-	protected void SendOutDisconnectMessage(bool expected)
-	{
-		SendOutDisconnectMessage(expected ? null : new InvalidOperationException(LocalizedStrings.UnexpectedDisconnection));
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendOutDisconnectMessageAsync(bool expected, CancellationToken cancellationToken)
+		=> SendOutDisconnectMessageAsync(expected ? null : new InvalidOperationException(LocalizedStrings.UnexpectedDisconnection), cancellationToken);
 
 	/// <summary>
-	/// Send to <see cref="SendOutMessage"/> disconnect message.
+	/// Send to <see cref="SendOutMessageAsync"/> disconnect message.
 	/// </summary>
 	/// <param name="error">Error info. Can be <see langword="null"/>.</param>
-	protected void SendOutDisconnectMessage(Exception error)
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendOutDisconnectMessageAsync(Exception error, CancellationToken cancellationToken)
 	{
-		SendOutMessage(error == null ? new DisconnectMessage() : new ConnectMessage
+		return SendOutMessageAsync(error == null ? new DisconnectMessage() : new ConnectMessage
 		{
 			Error = error
-		});
+		}, cancellationToken);
 	}
 
 	/// <summary>
-	/// Send to <see cref="SendOutMessage"/> connection state message.
+	/// Send to <see cref="SendOutMessageAsync"/> connection state message.
 	/// </summary>
 	/// <param name="state"><see cref="ConnectionStates"/></param>
-	protected void SendOutConnectionState(ConnectionStates state)
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendOutConnectionStateAsync(ConnectionStates state, CancellationToken cancellationToken)
 	{
 		if (state.ToMessage() is Message msg)
-			SendOutMessage(msg);
+			return SendOutMessageAsync(msg, cancellationToken);
+
+		return default;
 	}
 
 	/// <summary>
-	/// Initialize a new message <see cref="ErrorMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="ErrorMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="description">Error details.</param>
-	protected void SendOutError(string description)
-	{
-		SendOutError(new InvalidOperationException(description));
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendOutErrorAsync(string description, CancellationToken cancellationToken)
+		=> SendOutErrorAsync(new InvalidOperationException(description), cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="ErrorMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="ErrorMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="error">Error details.</param>
-	protected void SendOutError(Exception error)
-	{
-		SendOutMessage(error.ToErrorMessage());
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendOutErrorAsync(Exception error, CancellationToken cancellationToken)
+		=> SendOutMessageAsync(error.ToErrorMessage(), cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="SubscriptionResponseMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="SubscriptionResponseMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="originalTransactionId">ID of the original message for which this message is a response.</param>
+	/// <param name="cancellationToken">Cancellation token.</param>
 	/// <param name="error">Subscribe or unsubscribe error info. To be set if the answer.</param>
-	protected void SendSubscriptionReply(long originalTransactionId, Exception error = null)
-	{
-		SendOutMessage(originalTransactionId.CreateSubscriptionResponse(error));
-	}
+	protected ValueTask SendSubscriptionReplyAsync(long originalTransactionId, CancellationToken cancellationToken, Exception error = null)
+		=> SendOutMessageAsync(originalTransactionId.CreateSubscriptionResponse(error), cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="SubscriptionResponseMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="SubscriptionResponseMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="originalTransactionId">ID of the original message for which this message is a response.</param>
-	protected void SendSubscriptionNotSupported(long originalTransactionId)
-	{
-		SendOutMessage(originalTransactionId.CreateNotSupported());
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendSubscriptionNotSupportedAsync(long originalTransactionId, CancellationToken cancellationToken)
+		=> SendOutMessageAsync(originalTransactionId.CreateNotSupported(), cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="SubscriptionFinishedMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="SubscriptionFinishedMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="originalTransactionId">ID of the original message for which this message is a response.</param>
+	/// <param name="cancellationToken">Cancellation token.</param>
 	/// <param name="nextFrom"><see cref="SubscriptionFinishedMessage.NextFrom"/>.</param>
-	protected void SendSubscriptionFinished(long originalTransactionId, DateTime? nextFrom = null)
-	{
-		SendOutMessage(new SubscriptionFinishedMessage { OriginalTransactionId = originalTransactionId, NextFrom = nextFrom });
-	}
+	protected ValueTask SendSubscriptionFinishedAsync(long originalTransactionId, CancellationToken cancellationToken, DateTime? nextFrom = null)
+		=> SendOutMessageAsync(new SubscriptionFinishedMessage { OriginalTransactionId = originalTransactionId, NextFrom = nextFrom }, cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="SubscriptionOnlineMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="SubscriptionOnlineMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="originalTransactionId">ID of the original message for which this message is a response.</param>
-	protected void SendSubscriptionOnline(long originalTransactionId)
-	{
-		SendOutMessage(new SubscriptionOnlineMessage { OriginalTransactionId = originalTransactionId });
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendSubscriptionOnlineAsync(long originalTransactionId, CancellationToken cancellationToken)
+		=> SendOutMessageAsync(new SubscriptionOnlineMessage { OriginalTransactionId = originalTransactionId }, cancellationToken);
 
 	/// <summary>
-	/// Initialize a new message <see cref="SubscriptionOnlineMessage"/> or <see cref="SubscriptionFinishedMessage"/> and pass it to the method <see cref="SendOutMessage"/>.
+	/// Initialize a new message <see cref="SubscriptionOnlineMessage"/> or <see cref="SubscriptionFinishedMessage"/> and pass it to the method <see cref="SendOutMessageAsync"/>.
 	/// </summary>
 	/// <param name="message">Subscription.</param>
-	protected void SendSubscriptionResult(ISubscriptionMessage message)
-	{
-		SendOutMessage(message.CreateResult());
-	}
+	/// <param name="cancellationToken">Cancellation token.</param>
+	protected ValueTask SendSubscriptionResultAsync(ISubscriptionMessage message, CancellationToken cancellationToken)
+		=> SendOutMessageAsync(message.CreateResult(), cancellationToken);
 
 	/// <inheritdoc />
 	public virtual IOrderLogMarketDepthBuilder CreateOrderLogMarketDepthBuilder(SecurityId securityId)
 		=> new OrderLogMarketDepthBuilder(securityId);
 
 	/// <inheritdoc />
-	public virtual TimeSpan GetHistoryStepSize(SecurityId securityId, DataType dataType, out TimeSpan iterationInterval)
-		=> Extensions.GetHistoryStepSize(this, securityId, dataType, out iterationInterval);
-
-	/// <inheritdoc />
-	public virtual int? GetMaxCount(DataType dataType) => dataType.GetDefaultMaxCount();
-
-	/// <inheritdoc />
 	public virtual bool IsAllDownloadingSupported(DataType dataType) => false;
 
 	/// <inheritdoc />
 	public virtual bool IsSecurityRequired(DataType dataType) => dataType.IsSecurityRequired;
-
-	/// <inheritdoc />
-	[Browsable(false)]
-	public virtual bool UseInChannel => false;
-
-	/// <inheritdoc />
-	[Browsable(false)]
-	public virtual bool UseOutChannel => true;
 
 	/// <inheritdoc />
 	[Display(
@@ -573,7 +776,7 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		Id = storage.GetValue(nameof(Id), Id);
 		HeartbeatInterval = storage.GetValue<TimeSpan>(nameof(HeartbeatInterval));
@@ -591,41 +794,44 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 		}
 
 		if (storage.ContainsKey(nameof(ReConnectionSettings)))
-			ReConnectionSettings.Load(storage, nameof(ReConnectionSettings));
+			await ReConnectionSettings.LoadAsync(storage, nameof(ReConnectionSettings), cancellationToken);
 
 		EnqueueSubscriptions = storage.GetValue(nameof(EnqueueSubscriptions), EnqueueSubscriptions);
 		IterationInterval = storage.GetValue(nameof(IterationInterval), IterationInterval);
 
-		base.Load(storage);
+		MaxParallelMessages = storage.GetValue(nameof(MaxParallelMessages), MaxParallelMessages);
+		FaultDelay = storage.GetValue(nameof(FaultDelay), FaultDelay);
+
+		await base.LoadAsync(storage, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		storage.SetValue(nameof(Id), Id);
-		storage.SetValue(nameof(HeartbeatInterval), HeartbeatInterval);
-		storage.SetValue(nameof(SupportedInMessages), Do.Invariant(() => SupportedInMessages.Select(t => t.To<string>()).ToArray()));
-		storage.SetValue(nameof(ReConnectionSettings), ReConnectionSettings.Save());
-		storage.SetValue(nameof(EnqueueSubscriptions), EnqueueSubscriptions);
-		storage.SetValue(nameof(IterationInterval), IterationInterval);
+		storage
+			.Set(nameof(Id), Id)
+			.Set(nameof(HeartbeatInterval), HeartbeatInterval)
+			.Set(nameof(SupportedInMessages), Do.Invariant(() => SupportedInMessages.Select(t => t.To<string>()).ToArray()))
+			.Set(nameof(ReConnectionSettings), await ReConnectionSettings.SaveAsync(cancellationToken))
+			.Set(nameof(EnqueueSubscriptions), EnqueueSubscriptions)
+			.Set(nameof(IterationInterval), IterationInterval)
+			.Set(nameof(MaxParallelMessages), MaxParallelMessages)
+			.Set(nameof(FaultDelay), FaultDelay)
+		;
 
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="MessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public virtual IMessageChannel Clone()
+	public virtual async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
 		var clone = GetType().CreateInstance<MessageAdapter>(TransactionIdGenerator);
-		clone.Load(this.Save());
+		await clone.LoadAsync(await this.SaveAsync(cancellationToken), cancellationToken);
 		return clone;
-	}
-
-	object ICloneable.Clone()
-	{
-		return Clone();
 	}
 
 	private PropertyChangedEventHandler _propertyChanged;
@@ -643,22 +849,5 @@ public abstract class MessageAdapter : BaseLogReceiver, IMessageAdapter, INotify
 	protected void OnPropertyChanged([CallerMemberName]string propertyName = null)
 	{
 		_propertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-	}
-}
-
-/// <summary>
-/// Special adapter, which transmits directly to the output of all incoming messages.
-/// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="PassThroughMessageAdapter"/>.
-/// </remarks>
-/// <param name="transactionIdGenerator">Transaction id generator.</param>
-public class PassThroughMessageAdapter(IdGenerator transactionIdGenerator) : MessageAdapter(transactionIdGenerator)
-{
-	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
-	{
-		SendOutMessage(message);
-		return true;
 	}
 }

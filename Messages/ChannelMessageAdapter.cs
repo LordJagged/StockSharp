@@ -17,8 +17,8 @@ public class ChannelMessageAdapter : MessageAdapterWrapper
 		InputChannel = inputChannel ?? throw new ArgumentNullException(nameof(inputChannel));
 		OutputChannel = outputChannel ?? throw new ArgumentNullException(nameof(outputChannel));
 
-		InputChannel.NewOutMessage += InputChannelOnNewOutMessage;
-		OutputChannel.NewOutMessage += OutputChannelOnNewOutMessage;
+		InputChannel.NewOutMessageAsync += InputChannelOnNewOutMessage;
+		OutputChannel.NewOutMessageAsync += OutputChannelOnNewOutMessage;
 	}
 
 	/// <summary>
@@ -41,30 +41,26 @@ public class ChannelMessageAdapter : MessageAdapterWrapper
 	/// </summary>
 	public bool OwnOutputChannel { get; set; } = true;
 
-	private void OutputChannelOnNewOutMessage(Message message)
-	{
-		RaiseNewOutMessage(message);
-	}
+	private ValueTask InputChannelOnNewOutMessage(Message message, CancellationToken cancellationToken)
+		=> InnerAdapter.SendInMessageAsync(message, cancellationToken);
+
+	private ValueTask OutputChannelOnNewOutMessage(Message message, CancellationToken cancellationToken)
+		=> RaiseNewOutMessageAsync(message, cancellationToken);
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (!OutputChannel.IsOpened())
 			OutputChannel.Open();
 
-		OutputChannel.SendInMessage(message);
-	}
-
-	private void InputChannelOnNewOutMessage(Message message)
-	{
-		InnerAdapter.SendInMessage(message);
+		return OutputChannel.SendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
 	public override void Dispose()
 	{
-		InputChannel.NewOutMessage -= InputChannelOnNewOutMessage;
-		OutputChannel.NewOutMessage -= OutputChannelOnNewOutMessage;
+		InputChannel.NewOutMessageAsync -= InputChannelOnNewOutMessage;
+		OutputChannel.NewOutMessageAsync -= OutputChannelOnNewOutMessage;
 
 		if (OwnInputChannel)
 			InputChannel.Dispose();
@@ -76,32 +72,21 @@ public class ChannelMessageAdapter : MessageAdapterWrapper
 	}
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (!InputChannel.IsOpened())
 			InputChannel.Open();
 
-		return InputChannel.SendInMessage(message);
-	}
-
-	/// <summary>
-	/// Send outgoing message.
-	/// </summary>
-	/// <param name="message">Message.</param>
-	public void SendOutMessage(Message message)
-	{
-		if (!OutputChannel.IsOpened())
-			OutputChannel.Open();
-
-		OutputChannel.SendInMessage(message);
+		return InputChannel.SendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="ChannelMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new ChannelMessageAdapter(InnerAdapter.TypedClone(), InputChannel.Clone(), OutputChannel.Clone());
+		return new ChannelMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), InputChannel.TypedClone(), OutputChannel.TypedClone());
 	}
 }

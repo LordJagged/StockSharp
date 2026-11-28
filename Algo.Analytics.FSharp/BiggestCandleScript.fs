@@ -1,4 +1,4 @@
-﻿namespace StockSharp.Algo.Analytics
+namespace StockSharp.Algo.Analytics
 
 open System
 open System.Linq
@@ -9,6 +9,8 @@ open System.Threading.Tasks
 open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
+
+open FSharp.Control
 
 open StockSharp.Messages
 open StockSharp.Algo.Analytics
@@ -34,64 +36,73 @@ type BiggestCandleScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // Create 2D/3D charts for biggest candle by price length and by volume
-                let priceChart = panel.CreateChart<DateTime, decimal, decimal>()
-                let volChart = panel.CreateChart<DateTime, decimal, decimal>()
+            task {
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
+                else
+                    // Create 2D/3D charts for biggest candle by price length and by volume
+                    let priceChart = panel.CreateChart<DateTime, decimal, decimal>()
+                    let volChart = panel.CreateChart<DateTime, decimal, decimal>()
 
-                // Lists to store the biggest candles
-                let bigPriceCandles = List<CandleMessage>()
-                let bigVolCandles = List<CandleMessage>()
+                    // Lists to store the biggest candles
+                    let bigPriceCandles = List<CandleMessage>()
+                    let bigVolCandles = List<CandleMessage>()
+                    let mutable idx = 0
 
-                // Iterate over each security
-                for security in securities do
-                    // Stop calculation if user canceled script execution
-                    if cancellationToken.IsCancellationRequested then
-                        ()
-                    else
-                        // Get candle storage for the specified timeframe
-                        let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
-                        // Load all candles in the specified date range
-                        let allCandles = candleStorage.Load(from, ``to``).ToArray()
+                    // Iterate over each security
+                    for security in securities do
+                        // Stop calculation if user canceled script execution
+                        if not cancellationToken.IsCancellationRequested then
+                            idx <- idx + 1
+                            logs.LogInfo("Processing {0} of {1}: {2}...", idx, securities.Length, security)
 
-                        // The candle with the biggest range (by high-low difference)
-                        let bigPriceCandle =
-                            allCandles
-                                .OrderByDescending(fun c -> c.GetLength())
-                                .FirstOrDefault()
+                            // Get candle storage for the specified timeframe
+                            let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
 
-                        // The candle with the biggest volume
-                        let bigVolCandle =
-                            allCandles
-                                .OrderByDescending(fun c -> c.TotalVolume)
-                                .FirstOrDefault()
+                            // Find biggest candles by iterating through stream
+                            let mutable bigPriceCandle: CandleMessage = null
+                            let mutable bigVolCandle: CandleMessage = null
+                            let mutable maxLength = 0m
+                            let mutable maxVolume = 0m
+                            let mutable prevDate = DateOnly.MinValue
 
-                        // If found, add to respective lists
-                        if not (isNull bigPriceCandle) then
-                            bigPriceCandles.Add(bigPriceCandle)
+                            do! candleStorage.LoadAsync(from, ``to``)
+                                |> TaskSeq.iter (fun candle ->
+                                    let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                    if currDate <> prevDate then
+                                        prevDate <- currDate
+                                        logs.LogInfo("  {0}...", currDate)
 
-                        if not (isNull bigVolCandle) then
-                            bigVolCandles.Add(bigVolCandle)
+                                    let length = candle.GetLength()
+                                    if isNull bigPriceCandle || length > maxLength then
+                                        maxLength <- length
+                                        bigPriceCandle <- candle
 
-                // Draw the biggest price candles on the price chart
-                priceChart.Append(
-                    "prices",
-                    bigPriceCandles.Select(fun c -> c.OpenTime),
-                    bigPriceCandles.Select(fun c -> c.GetMiddlePrice(Nullable())),
-                    bigPriceCandles.Select(fun c -> c.GetLength())
-                )
+                                    if isNull bigVolCandle || candle.TotalVolume > maxVolume then
+                                        maxVolume <- candle.TotalVolume
+                                        bigVolCandle <- candle
+                                )
 
-                // Draw the biggest volume candles on the volume chart
-                volChart.Append(
-                    "prices",
-                    bigVolCandles.Select(fun c -> c.OpenTime),
-                    // Notice that for the Y2 axis we use the middle price from bigPriceCandles 
-                    // to match the C# code; but you may want to adjust this logic if needed
-                    bigPriceCandles.Select(fun c -> c.GetMiddlePrice(Nullable())),
-                    bigVolCandles.Select(fun c -> c.TotalVolume)
-                )
+                            // If found, add to respective lists
+                            if not (isNull bigPriceCandle) then
+                                bigPriceCandles.Add(bigPriceCandle)
 
-                Task.CompletedTask
+                            if not (isNull bigVolCandle) then
+                                bigVolCandles.Add(bigVolCandle)
+
+                    // Draw the biggest price candles on the price chart
+                    priceChart.Append(
+                        "prices",
+                        bigPriceCandles.Select(fun c -> c.OpenTime),
+                        bigPriceCandles.Select(fun c -> c.GetMiddlePrice(Nullable())),
+                        bigPriceCandles.Select(fun c -> c.GetLength())
+                    )
+
+                    // Draw the biggest volume candles on the volume chart
+                    volChart.Append(
+                        "volumes",
+                        bigVolCandles.Select(fun c -> c.OpenTime),
+                        bigVolCandles.Select(fun c -> c.TotalVolume),
+                        bigVolCandles.Select(fun c -> c.TotalVolume)
+                    )
+            }

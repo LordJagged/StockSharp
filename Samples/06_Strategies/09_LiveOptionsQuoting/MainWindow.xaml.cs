@@ -1,10 +1,12 @@
 namespace StockSharp.Samples.Strategies.LiveOptionsQuoting;
+#pragma warning disable CS0618 // Type or member is obsolete
 
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -17,6 +19,7 @@ using Ecng.Common;
 using Ecng.Serialization;
 using Ecng.Xaml;
 using Ecng.Logging;
+using Ecng.IO;
 
 using StockSharp.Configuration;
 using StockSharp.Algo;
@@ -31,6 +34,7 @@ using StockSharp.Algo.Strategies.Quoting;
 public partial class MainWindow
 {
 	private static readonly string _settingsFile = $"connection{Paths.DefaultSettingsExt}";
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	public readonly Connector Connector = new();
 
@@ -109,18 +113,23 @@ public partial class MainWindow
 
 		var loaded = false;
 
-		Loaded += (sender, args) =>
+		Loaded += async (sender, args) =>
 		{
 			if(loaded) return;
 
 			loaded = true;
 
-			DrawTestData();
-			InitConnector();
+			await DrawTestDataAsync();
+			await InitConnectorAsync();
 		};
 	}
 
-	private void DrawTestData()
+	private void OnLoaded(object sender, System.Windows.RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
+	private async Task DrawTestDataAsync()
 	{
 		//
 		// prepare test data
@@ -192,17 +201,17 @@ public partial class MainWindow
 		});
 
 		_model.MarketDataProvider = dummyProvider;
-		_model.ExchangeInfoProvider = new InMemoryExchangeInfoProvider();
 		_model.UnderlyingAsset = asset;
 
 		//
 		// draw test data on the pos chart
 
-		var model = new BasketBlackScholes(asset, dummyProvider, _model.ExchangeInfoProvider, dummyProvider);
+		var model = new BasketBlackScholes(asset, dummyProvider, dummyProvider);
 
 		foreach (var s in securities.Where(s => s.OptionType == OptionTypes.Call || s.OptionType == OptionTypes.Put))
 		{
-			model.InnerModels.Add(new(s, dummyProvider, dummyProvider, _model.ExchangeInfoProvider));
+			var ua = await s.GetUnderlyingAssetAsync(dummyProvider, default);
+			model.InnerModels.Add(new(s, ua, dummyProvider));
 		}
 
 		PosChart.Model = model;
@@ -247,7 +256,7 @@ public partial class MainWindow
 		return s;
 	}
 
-	private void InitConnector()
+	private async Task InitConnectorAsync()
 	{
 		// subscribe on connection successfully event
 		Connector.Connected += () =>
@@ -310,13 +319,13 @@ public partial class MainWindow
 
 		try
 		{
-			if (_settingsFile.IsConfigExists())
+			if (_settingsFile.IsConfigExists(_fileSystem))
 			{
 				var ctx = new ContinueOnExceptionContext();
 				ctx.Error += ex => ex.LogError();
 
 				using (ctx.ToScope())
-					Connector.LoadIfNotNull(_settingsFile.Deserialize<SettingsStorage>());
+					await Connector.LoadIfNotNullAsync(await _settingsFile.DeserializeAsync<SettingsStorage>(_fileSystem, default), default);
 			}
 		}
 		catch
@@ -333,10 +342,10 @@ public partial class MainWindow
 		ConnectBtn.IsEnabled = true;
 	}
 
-	private void SettingsClick(object sender, RoutedEventArgs e)
+	private async void SettingsClick(object sender, RoutedEventArgs e)
 	{
-		if (Connector.Configure(this))
-			Connector.Save().Serialize(_settingsFile);
+		if (await Connector.ConfigureAsync(this, default))
+			await (await Connector.SaveAsync(default)).SerializeAsync(_fileSystem, _settingsFile, true, default);
 	}
 
 	private void Level1FieldsCtrl_OnEditValueChanged(object sender, EditValueChangedEventArgs e)
@@ -368,7 +377,7 @@ public partial class MainWindow
 
 			Portfolio.Portfolios = new PortfolioDataSource(Connector);
 
-			PosChart.Model = new(Connector, Connector, Connector.ExchangeInfoProvider, Connector);
+			PosChart.Model = new(Connector, Connector);
 
 			Connector.Connect();
 		}
@@ -431,9 +440,12 @@ public partial class MainWindow
 	}
 
 	private readonly List<Subscription> _prevSubscriptions = new();
+	private int _assetSelection;
 
-	private void Assets_OnSelectionChanged(object sender, EditValueChangedEventArgs e)
+	private async void Assets_OnSelectionChanged(object sender, EditValueChangedEventArgs e)
 	{
+		var selection = ++_assetSelection;
+
 		foreach (var subscription in _prevSubscriptions)
 		{
 			Connector.UnSubscribe(subscription);
@@ -464,10 +476,12 @@ public partial class MainWindow
 		_model.Clear();
 		_options.Clear();
 
-		var options = asset.GetDerivatives(Connector);
-
-		foreach (var security in options)
+		await foreach (var security in asset.GetDerivativesAsync(Connector, null))
 		{
+			// a later selection has taken over while the options were being read
+			if (selection != _assetSelection)
+				return;
+
 			_model.Add(security);
 			_options.Add(security);
 
@@ -511,7 +525,7 @@ public partial class MainWindow
 		Start.IsEnabled = option != null;
 	}
 
-	private void StartClick(object sender, RoutedEventArgs e)
+	private async void StartClick(object sender, RoutedEventArgs e)
 	{
 		var option = SelectedOption;
 
@@ -524,7 +538,7 @@ public partial class MainWindow
 		// create delta hedge strategy
 		var hedge = new DeltaHedgeStrategy(PosChart.Model)
 		{
-			Security = option.GetUnderlyingAsset(Connector),
+			Security = await option.GetUnderlyingAssetAsync(Connector, default),
 			Portfolio = Portfolio.SelectedPortfolio,
 			Connector = Connector,
 		};
@@ -546,23 +560,30 @@ public partial class MainWindow
 		hedge.ChildStrategies.Add(quoting);
 
 		// start hedging
-		hedge.Start();
+		await hedge.StartAsync();
 
-		wnd.Closed += (s1, e1) =>
+		wnd.Closed += async (s1, e1) =>
 		{
 			// force close all strategies while the DOM was closed
-			hedge.Stop();
+			await hedge.StopAsync();
 		};
 
 		// show DOM
 		wnd.Show();
 	}
 
-	private void TryUpdateDepth(Subscription subscription, IOrderBookMessage depth)
+	private async void TryUpdateDepth(Subscription subscription, IOrderBookMessage depth)
 	{
 		if (!_quotesWindows.TryGetValue(depth.SecurityId, out var wnd))
 			return;
 
-		wnd.Update(depth.ImpliedVolatility(Connector, Connector, _model.ExchangeInfoProvider, depth.ServerTime));
+		try
+		{
+			wnd.Update(await depth.ImpliedVolatilityAsync(Connector, Connector, depth.ServerTime, 0, 0, default));
+		}
+		catch (Exception ex)
+		{
+			ex.LogError();
+		}
 	}
 }

@@ -4,6 +4,8 @@ using System;
 
 using Ecng.Logging;
 
+using Ecng.Common;
+
 using StockSharp.Algo;
 using StockSharp.Algo.Strategies;
 using StockSharp.Algo.Strategies.Quoting;
@@ -110,7 +112,7 @@ public class MqStrategy : Strategy
 		);
 
 		// Calculate quoting volume
-		var quotingVolume = Volume + Math.Abs(Position);
+		var quotingVolume = Volume + Position.Abs();
 
 		// Create and initialize the processor
 		_quotingProcessor = new QuotingProcessor(

@@ -9,23 +9,26 @@ public enum StorageModes
 	/// <summary>
 	/// None.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.NoneKey)]
 	None = 1,
 
 	/// <summary>
 	/// Incremental.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.IncrementalKey)]
 	Incremental = None << 1,
 
 	/// <summary>
 	/// Snapshot.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.SnapshotKey)]
 	Snapshot = Incremental << 1,
 }
 
 /// <summary>
 /// Storage settings.
 /// </summary>
-public class StorageCoreSettings : IPersistable
+public class StorageCoreSettings : IAsyncPersistable
 {
 	/// <summary>
 	/// The storage of market data.
@@ -79,15 +82,19 @@ public class StorageCoreSettings : IPersistable
 	/// <returns>Check result.</returns>
 	public bool IsMode(StorageModes mode) => Mode.HasFlag(mode);
 
-	void IPersistable.Load(SettingsStorage storage)
+	Task IAsyncPersistable.LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		Mode = storage.GetValue(nameof(Mode), Mode);
 		Format = storage.GetValue(nameof(Format), Format);
+
+		return Task.CompletedTask;
 	}
 
-	void IPersistable.Save(SettingsStorage storage)
+	Task IAsyncPersistable.SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.SetValue(nameof(Mode), Mode);
 		storage.SetValue(nameof(Format), Format);
+
+		return Task.CompletedTask;
 	}
 }

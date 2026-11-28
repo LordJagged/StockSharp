@@ -8,6 +8,8 @@ using System.Threading.Tasks;
 
 using Ecng.Common;
 using Ecng.Logging;
+using Ecng.ComponentModel;
+using Ecng.IO;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Storages;
@@ -15,26 +17,29 @@ using StockSharp.Messages;
 using StockSharp.Algo.Storages.Csv;
 using StockSharp.Fix;
 using StockSharp.BusinessEntities;
+using StockSharp.Configuration;
 
 static class Program
 {
 	static async Task Main()
 	{
 		var token = CancellationToken.None;
+		var fs = Paths.FileSystem;
 
 		const string pathHistory = "Storage";
 
-		if (Directory.Exists(pathHistory))
-			IOHelper.ClearDirectory(pathHistory);
+		if (fs.DirectoryExists(pathHistory))
+			fs.ClearDirectory(pathHistory);
 		else
-			Directory.CreateDirectory(pathHistory);
+			fs.CreateDirectory(pathHistory);
 
 		var logger = new LogManager();
 		logger.Listeners.Add(new ConsoleLogListener());
 
 		var storageRegistry = new StorageRegistry();
 
-		var registry = new CsvEntityRegistry(Path.Combine(Directory.GetCurrentDirectory(), "Storage"));
+		await using var executor = TimeSpan.FromSeconds(1).CreateExecutorAndRun(ex => ConsoleHelper.ConsoleError(ex.ToString()));
+		var registry = new CsvEntityRegistry(fs, Path.Combine(Directory.GetCurrentDirectory(), "Storage"), executor);
 		var securityStorage = (ISecurityStorage)registry.Securities;
 
 		var remoteDrive = new RemoteMarketDataDrive(RemoteMarketDataDrive.DefaultAddress, new FixMessageAdapter(new IncrementalIdGenerator()))
@@ -50,11 +55,6 @@ static class Program
 				//
 				//Password = "hydra_user".To<SecureString>()
 			},
-
-			//
-			// uncomment to enable binary mode
-			//
-			//IsBinaryEnabled = true,
 		};
 
 		var secId = new SecurityId
@@ -65,13 +65,13 @@ static class Program
 
 		//----------------------------------Security------------------------------------------------------------------
 		var exchangeInfoProvider = new InMemoryExchangeInfoProvider();
-		await foreach (var secMsg in remoteDrive.LookupSecuritiesAsync(new() { SecurityId = secId }, registry.Securities, token).WithEnforcedCancellation(token))
+		await foreach (var secMsg in remoteDrive.LookupSecuritiesAsync(new() { SecurityId = secId }, registry.Securities).WithEnforcedCancellation(token))
 		{
 			await securityStorage.SaveAsync(secMsg.ToSecurity(exchangeInfoProvider), false, token);
 			Console.WriteLine($"Downloaded [{secMsg.SecurityId}]");
 		}
 
-		var securities = securityStorage.LookupAll();
+		var securities = await securityStorage.LookupAllAsync().ToArrayAsync(token);
 
 		foreach (var sec in securities)
 		{
@@ -84,22 +84,22 @@ static class Program
 		var startDate = now.AddDays(-30);
 		var endDate = now;
 
-		var localDrive = new LocalMarketDataDrive(pathHistory);
+		var localDrive = new LocalMarketDataDrive(fs, pathHistory);
 
 		const StorageFormats format = StorageFormats.Binary;
 
-		foreach (var dataType in await remoteDrive.GetAvailableDataTypesAsync(secId, format, token))
+		await foreach (var dataType in remoteDrive.GetAvailableDataTypesAsync(secId, format))
 		{
 			var localStorage = storageRegistry.GetStorage(secId, dataType, localDrive, format);
 			var remoteStorage = remoteDrive.GetStorageDrive(secId, dataType, format);
 
-			Console.WriteLine($"Remote {dataType}: {(await remoteStorage.GetDatesAsync(token)).FirstOrDefault()}-{(await remoteStorage.GetDatesAsync(token)).LastOrDefault()}");
+			Console.WriteLine($"Remote {dataType}: {await remoteStorage.GetDatesAsync().FirstOrDefaultAsync(token)}-{await remoteStorage.GetDatesAsync().LastOrDefaultAsync(token)}");
 
-			var dates = (await remoteStorage.GetDatesAsync(token)).Where(date => date >= startDate && date <= endDate).ToList();
+			var dates = await remoteStorage.GetDatesAsync().Where(date => date >= startDate && date <= endDate).ToListAsync(token);
 
 			foreach (var dateTime in dates)
 			{
-				using (var stream = await remoteStorage.LoadStreamAsync(dateTime, cancellationToken: token))
+				using (var stream = await remoteStorage.LoadStreamAsync(dateTime, default, token))
 				{
 					if (stream == Stream.Null)
 						continue;
@@ -110,8 +110,8 @@ static class Program
 				Console.WriteLine($"{dataType}={dateTime}");
 
 				var left = 100;
-				var localStor = localStorage.LoadAsync(dateTime, token);
-				await foreach (var marketDate in localStor)
+				var localStor = localStorage.LoadAsync(dateTime);
+				await foreach (var marketDate in localStor.WithCancellation(token))
 				{
 					Console.WriteLine(marketDate);
 

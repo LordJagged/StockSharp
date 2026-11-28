@@ -13,14 +13,14 @@ public class SlippageMessageAdapter(IMessageAdapter innerAdapter, ISlippageManag
 	private readonly ISlippageManager _slippageManager = slippageManager ?? throw new ArgumentNullException(nameof(slippageManager));
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		_slippageManager.ProcessMessage(message);
-		return base.OnSendInMessage(message);
+		return base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (message.Type != MessageTypes.Reset)
 		{
@@ -30,15 +30,16 @@ public class SlippageMessageAdapter(IMessageAdapter innerAdapter, ISlippageManag
 				execMsg.Slippage ??= s;
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		return base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="SlippageMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new SlippageMessageAdapter(InnerAdapter.TypedClone(), _slippageManager.Clone());
+		return new SlippageMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), await _slippageManager.CloneAsync(cancellationToken));
 	}
 }

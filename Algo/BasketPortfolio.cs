@@ -23,7 +23,7 @@ public abstract class BasketPortfolio : Portfolio
 /// </summary>
 public class WeightedPortfolio : BasketPortfolio
 {
-	private sealed class WeightsDictionary(WeightedPortfolio parent, IConnector connector) : CachedSynchronizedDictionary<Portfolio, decimal>
+	private sealed class WeightsDictionary : CachedSynchronizedDictionary<Portfolio, decimal>
 	{
 		private sealed class WeightedPosition : BasketPosition
 		{
@@ -37,7 +37,8 @@ public class WeightedPortfolio : BasketPortfolio
 
 				foreach (var position in _innerPositions)
 				{
-					var mult = portfolio.Weights[position.Portfolio];
+					if (!portfolio.Weights.TryGetValue(position.Portfolio, out var mult))
+						continue;
 
 					if (beginValue == null)
 						beginValue = mult * position.BeginValue;
@@ -65,14 +66,24 @@ public class WeightedPortfolio : BasketPortfolio
 			public override IEnumerable<Position> InnerPositions => _innerPositions;
 		}
 
-		private readonly WeightedPortfolio _parent = parent ?? throw new ArgumentNullException(nameof(parent));
+		private readonly WeightedPortfolio _parent;
+		private readonly IConnector _connector;
+
+		public WeightsDictionary(WeightedPortfolio parent, IConnector connector)
+		{
+			_parent = parent ?? throw new ArgumentNullException(nameof(parent));
+			_connector = connector ?? throw new ArgumentNullException(nameof(connector));
+
+			// Initialize parent properties with defaults
+			RefreshParent();
+		}
 
 		public IEnumerable<BasketPosition> Positions
 		{
 			get
 			{
 				return CachedKeys
-					.SelectMany(pf => connector.Positions.Where(pos => pos.Portfolio == pf))
+					.SelectMany(pf => _connector.Positions.Where(pos => pos.Portfolio == pf))
 					.GroupBy(pos => pos.Security)
 					.Select(g => new WeightedPosition(_parent, g));
 			}
@@ -136,7 +147,7 @@ public class WeightedPortfolio : BasketPortfolio
 
 			_parent.BeginValue = beginValue.Value;
 			_parent.CurrentValue = currentValue.Value;
-			_parent.Leverage = leverage.Value / Count;
+			_parent.Leverage = Count > 0 ? leverage.Value / Count : 0;
 			_parent.Commission = commission.Value;
 		}
 
@@ -146,9 +157,9 @@ public class WeightedPortfolio : BasketPortfolio
 				throw new ArgumentNullException(nameof(currency));
 
 			if (part is null)
-				throw new ArgumentNullException(nameof(part));
+				return 0m.ToCurrency(currency.Type);
 
-			return (currency.Value * weight * part.Value).ToCurrency(currency.Type);
+			return (weight * part.Value).ToCurrency(currency.Type);
 		}
 	}
 

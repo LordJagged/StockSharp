@@ -72,17 +72,14 @@ class CandleStorage<TCandleMessage> :
 
 		IMarketDataMetaInfo IMarketDataSerializer.CreateMetaInfo(DateTime date) => _serializer.CreateMetaInfo(date);
 
-		void IMarketDataSerializer.Serialize(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo)
-			=> _serializer.Serialize(stream, data, metaInfo);
+		ValueTask IMarketDataSerializer.SerializeAsync(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
+			=> _serializer.SerializeAsync(stream, data, metaInfo, cancellationToken);
 
-		IEnumerable<CandleMessage> IMarketDataSerializer<CandleMessage>.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
-			=> _serializer.Deserialize(stream, metaInfo);
+		IAsyncEnumerable<CandleMessage> IMarketDataSerializer<CandleMessage>.DeserializeAsync(Stream stream, IMarketDataMetaInfo metaInfo)
+			=> _serializer.DeserializeAsync(stream, metaInfo);
 
-		void IMarketDataSerializer<CandleMessage>.Serialize(Stream stream, IEnumerable<CandleMessage> data, IMarketDataMetaInfo metaInfo)
-			=> _serializer.Serialize(stream, data, metaInfo);
-
-		IEnumerable IMarketDataSerializer.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
-			=> _serializer.Deserialize(stream, metaInfo);
+		ValueTask IMarketDataSerializer<CandleMessage>.SerializeAsync(Stream stream, IEnumerable<CandleMessage> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
+			=> _serializer.SerializeAsync(stream, data, metaInfo, cancellationToken);
 	}
 
 	private readonly CandleSerializer _serializer;
@@ -112,8 +109,8 @@ class CandleStorage<TCandleMessage> :
 		}
 	}
 
-	IAsyncEnumerable<CandleMessage> IMarketDataStorage<CandleMessage>.LoadAsync(DateTime date, CancellationToken cancellationToken)
-		=> LoadAsync(date, cancellationToken);
+	IAsyncEnumerable<CandleMessage> IMarketDataStorage<CandleMessage>.LoadAsync(DateTime date)
+		=> LoadAsync(date);
 
 	IMarketDataSerializer<CandleMessage> IMarketDataStorage<CandleMessage>.Serializer => _serializer;
 

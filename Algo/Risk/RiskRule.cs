@@ -3,7 +3,7 @@ namespace StockSharp.Algo.Risk;
 /// <summary>
 /// Base risk-rule.
 /// </summary>
-public abstract class RiskRule : BaseLogReceiver, IRiskRule, INotifyPropertyChanged
+public abstract class RiskRule : IRiskRule, INotifyPropertyChanged
 {
 	/// <summary>
 	/// Initialize <see cref="RiskRule"/>.
@@ -12,14 +12,6 @@ public abstract class RiskRule : BaseLogReceiver, IRiskRule, INotifyPropertyChan
 	{
 		UpdateTitle();
 	}
-
-	/// <inheritdoc/>
-	[Browsable(false)]
-	public override Guid Id { get => base.Id; set => base.Id = value; }
-
-	/// <inheritdoc/>
-	[Browsable(false)]
-	public override string Name { get => base.Name; set => base.Name = value; }
 
 	/// <summary>
 	/// Get title.
@@ -78,19 +70,19 @@ public abstract class RiskRule : BaseLogReceiver, IRiskRule, INotifyPropertyChan
 	public abstract bool ProcessMessage(Message message);
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public virtual Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		Action = storage.GetValue<RiskActions>(nameof(Action));
 
-		base.Load(storage);
+		return Task.CompletedTask;
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public virtual Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.SetValue(nameof(Action), Action.To<string>());
 
-		base.Save(storage);
+		return Task.CompletedTask;
 	}
 
 	private PropertyChangedEventHandler _propertyChanged;

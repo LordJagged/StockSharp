@@ -38,10 +38,11 @@ public enum UnitTypes
 	Step,
 
 	/// <summary>
-	/// The limited value. This unit allows to set a specific change number, which cannot be used in arithmetic operations <see cref="Unit"/>.
+	/// Obsolete. Use <see cref="Absolute"/> instead.
 	/// </summary>
 	[EnumMember]
 	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.LimitKey)]
+	[Obsolete("Use Absolute value.")]
 	Limit,
 }
 
@@ -50,7 +51,7 @@ public enum UnitTypes
 /// </summary>
 [Serializable]
 [DataContract]
-public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFormattable
+public partial class Unit : Equatable<Unit>, IOperable<Unit>, IAsyncPersistable, IFormattable
 {
 	private class UnitOperator : BaseOperator<Unit>
 	{
@@ -123,8 +124,10 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 		get => _type;
 		set
 		{
+#pragma warning disable CS0618
 			if (value < UnitTypes.Absolute || value > UnitTypes.Limit)
 				throw new ArgumentOutOfRangeException(nameof(value), value, LocalizedStrings.InvalidValue);
+#pragma warning restore CS0618
 
 			_type = value;
 		}
@@ -170,13 +173,14 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 	/// <returns>The result of the comparison.</returns>
 	public override int CompareTo(Unit other)
 	{
-		if (this == other)
+		if (ReferenceEquals(this, other))
 			return 0;
 
-		if (this < other)
-			return -1;
+		if (other is null)
+			return 1;
 
-		return 1;
+		var type = Type.CompareTo(other.Type);
+		return type != 0 ? type : Value.CompareTo(other.Value);
 	}
 
 	[Obsolete]
@@ -209,8 +213,10 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 		if (u2 is null)
 			return null;
 
+#pragma warning disable CS0618
 		if (u1.Type == UnitTypes.Limit || u2.Type == UnitTypes.Limit)
 			throw new ArgumentException(LocalizedStrings.LimitedValueNotMath);
+#pragma warning restore CS0618
 
 		if (operation is null)
 			throw new ArgumentNullException(nameof(operation));
@@ -302,43 +308,18 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 	/// <returns>A hash code.</returns>
 	public override int GetHashCode() => Type.GetHashCode() ^ Value.GetHashCode();
 
-	private bool? EqualsImpl(Unit other)
-	{
-		if (Type == other.Type)
-			return Value == other.Value;
-
-		if (Type == UnitTypes.Percent || other.Type == UnitTypes.Percent)
-			return false;
-
-		if (Type == UnitTypes.Limit || other.Type == UnitTypes.Limit)
-			return false;
-
-		var curr = this;
-
-		if (other.Type == UnitTypes.Absolute)
-		{
-			curr = Convert(other.Type);
-
-			if (curr is null)
-				return null;
-		}
-		else
-		{
-			other = other.Convert(Type);
-
-			if (other is null)
-				return null;
-		}
-
-		return curr.Value == other.Value;
-	}
+	// A percent, a point, a step and an absolute measure different things and nothing here turns one
+	// into another, so only two of the same kind can be told apart by their number. This is also what
+	// GetHashCode is built from, and what CompareTo orders by.
+	private bool EqualsImpl(Unit other)
+		=> Type == other.Type && Value == other.Value;
 
 	/// <summary>
 	/// Compare <see cref="Unit"/> on the equivalence.
 	/// </summary>
 	/// <param name="other">Another value with which to compare.</param>
 	/// <returns><see langword="true" />, if the specified object is equal to the current object, otherwise, <see langword="false" />.</returns>
-	protected override bool OnEquals(Unit other) => EqualsImpl(other) == true;
+	protected override bool OnEquals(Unit other) => EqualsImpl(other);
 
 	/// <summary>
 	/// Compare <see cref="Unit"/> on the equivalence.
@@ -361,12 +342,7 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 		if (u2 is null)
 			return true;
 
-		var res = u1.EqualsImpl(u2);
-
-		if (res == null)
-			return false;
-
-		return !res.Value;
+		return !u1.EqualsImpl(u2);
 	}
 
 	/// <summary>
@@ -404,12 +380,12 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 		{
 			UnitTypes.Percent	=> "%",
 			UnitTypes.Absolute	=> string.Empty,
-			UnitTypes.Limit		=> "l",
 
-#pragma warning disable CS0618 // Type or member is obsolete
-			UnitTypes.Step => "s",
-			UnitTypes.Point => "p",
-#pragma warning restore CS0618 // Type or member is obsolete
+#pragma warning disable CS0618
+			UnitTypes.Limit		=> "l",
+			UnitTypes.Step 		=> "s",
+			UnitTypes.Point 	=> "p",
+#pragma warning restore CS0618
 
 			_ => throw new ArgumentOutOfRangeException(nameof(type), type, LocalizedStrings.InvalidValue),
 		};
@@ -438,8 +414,11 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 
 		return Type switch
 		{
-			UnitTypes.Limit or UnitTypes.Absolute => value,
+			UnitTypes.Absolute => value,
 			UnitTypes.Percent => throw new InvalidOperationException(LocalizedStrings.PercentagesConvert),
+#pragma warning disable CS0618
+			UnitTypes.Limit => value,
+#pragma warning restore CS0618
 			_ => throw new InvalidOperationException(Type.ToString()),
 		};
 	}
@@ -557,19 +536,27 @@ public partial class Unit : Equatable<Unit>, IOperable<Unit>, IPersistable, IFor
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		Type = storage.GetValue<UnitTypes>(nameof(Type));
 		Value = storage.GetValue<decimal>(nameof(Value));
+
+		return Task.CompletedTask;
 	}
 
 	/// <summary>
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.SetValue(nameof(Type), Type.To<string>());
 		storage.SetValue(nameof(Value), Value);
+
+		return Task.CompletedTask;
 	}
 }

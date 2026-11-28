@@ -2,8 +2,6 @@ namespace StockSharp.Algo.Storages;
 
 using System.Net;
 
-using StockSharp.Algo.Storages.Remote;
-
 /// <summary>
 /// Remote storage of market data working via <see cref="RemoteStorageClient"/>.
 /// </summary>
@@ -24,10 +22,6 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 			if (dataType == null)
 				throw new ArgumentNullException(nameof(dataType));
 
-			// TODO
-			//if (drive == null)
-			//	throw new ArgumentNullException(nameof(drive));
-
 			_parent = parent ?? throw new ArgumentNullException(nameof(parent));
 			_securityId = securityId;
 			_dataType = dataType ?? throw new ArgumentNullException(nameof(dataType));
@@ -36,52 +30,96 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 
 		IMarketDataDrive IMarketDataStorageDrive.Drive => _parent;
 
-		private IEnumerable<DateTime> _dates;
+		private static readonly TimeSpan _datesCachePeriod = TimeSpan.FromSeconds(3);
+
+		private readonly Lock _datesSync = new();
+		private DateTime[] _dates;
 		private DateTime _prevDatesSync;
 
-		async ValueTask<IEnumerable<DateTime>> IMarketDataStorageDrive.GetDatesAsync(CancellationToken cancellationToken)
+		// Each change replaces the array rather than editing it, so a reader half way through the days
+		// finishes the list it started on.
+		private DateTime[] TryGetCachedDates()
 		{
-			if (_prevDatesSync == default || (DateTime.UtcNow - _prevDatesSync).TotalSeconds > 3)
+			using (_datesSync.EnterScope())
+				return _dates is not null && (DateTime.UtcNow - _prevDatesSync) <= _datesCachePeriod ? _dates : null;
+		}
+
+		private DateTime[] SetDates(DateTime[] dates)
+		{
+			using (_datesSync.EnterScope())
 			{
-				var client = _parent.EnsureGetClient();
-				_dates = await client.GetDatesAsync(_securityId, _dataType, _format, cancellationToken);
-
+				_dates = dates;
 				_prevDatesSync = DateTime.UtcNow;
-			}
 
-			return _dates;
+				return dates;
+			}
+		}
+
+		private void ChangeDate(DateTime date, bool remove)
+		{
+			date = date.UtcKind();
+
+			using (_datesSync.EnterScope())
+			{
+				if (_dates is null)
+					return;
+
+				if (remove)
+					_dates = [.. _dates.Where(d => d != date)];
+				else if (!_dates.Contains(date))
+					_dates = [.. _dates.Append(date).OrderBy(d => d)];
+			}
+		}
+
+		IAsyncEnumerable<DateTime> IMarketDataStorageDrive.GetDatesAsync()
+		{
+			return Impl();
+
+			async IAsyncEnumerable<DateTime> Impl([EnumeratorCancellation] CancellationToken cancellationToken = default)
+			{
+				var dates = TryGetCachedDates()
+					?? SetDates([.. await _parent.Client.GetDatesAsync(_securityId, _dataType, _format, cancellationToken)]);
+
+				foreach (var date in dates)
+				{
+					cancellationToken.ThrowIfCancellationRequested();
+					yield return date;
+				}
+			}
 		}
 
 		ValueTask IMarketDataStorageDrive.ClearDatesCacheAsync(CancellationToken cancellationToken)
 		{
-			//_parent.Invoke(f => f.ClearDatesCache(_parent.SessionId, _security.Id, _dataType, _arg));
+			using (_datesSync.EnterScope())
+			{
+				_dates = null;
+				_prevDatesSync = default;
+			}
+
 			return default;
 		}
 
-		ValueTask IMarketDataStorageDrive.DeleteAsync(DateTime date, CancellationToken cancellationToken)
+		async ValueTask IMarketDataStorageDrive.DeleteAsync(DateTime date, CancellationToken cancellationToken)
 		{
-			var client = _parent.EnsureGetClient();
-			return client.DeleteAsync(_securityId, _dataType, _format, date, cancellationToken);
+			await _parent.Client.DeleteAsync(_securityId, _dataType, _format, date, cancellationToken);
+
+			// A caller reads these days to decide what still has to be written, so a day this drive
+			// removed is out of them at once rather than after the cache expires.
+			ChangeDate(date, true);
 		}
 
-		ValueTask IMarketDataStorageDrive.SaveStreamAsync(DateTime date, Stream stream, CancellationToken cancellationToken)
+		async ValueTask IMarketDataStorageDrive.SaveStreamAsync(DateTime date, Stream stream, CancellationToken cancellationToken)
 		{
-			var client = _parent.EnsureGetClient();
-			return client.SaveStreamAsync(_securityId, _dataType, _format, date, stream, cancellationToken);
+			await _parent.Client.SaveStreamAsync(_securityId, _dataType, _format, date, stream, cancellationToken);
+
+			ChangeDate(date, false);
 		}
 
 		ValueTask<Stream> IMarketDataStorageDrive.LoadStreamAsync(DateTime date, bool readOnly, CancellationToken cancellationToken)
-		{
-			var client = _parent.EnsureGetClient();
-			return client.LoadStreamAsync(_securityId, _dataType, _format, date, cancellationToken);
-		}
+			=> _parent.Client.LoadStreamAsync(_securityId, _dataType, _format, date, cancellationToken);
 	}
 
 	private readonly SynchronizedDictionary<(SecurityId, DataType, StorageFormats), RemoteStorageDrive> _remoteStorages = [];
-	private readonly Func<IAsyncMessageAdapter> _createAdapter;
-	
-	private readonly SyncObject _clientSync = new();
-	private RemoteStorageClient _client;
 
 	/// <summary>
 	/// Default value for <see cref="Address"/>.
@@ -92,6 +130,9 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 	/// Default value for <see cref="TargetCompId"/>.
 	/// </summary>
 	public static readonly string DefaultTargetCompId = "StockSharpHydraMD";
+
+	private readonly Lazy<IMessageAdapter> _adapter;
+	private readonly bool _ownAdapter;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="RemoteMarketDataDrive"/>.
@@ -106,7 +147,7 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 	/// </summary>
 	/// <param name="address">Server address.</param>
 	public RemoteMarketDataDrive(EndPoint address)
-		: this(address, () => ServicesRegistry.AdapterProvider.CreateTransportAdapter(new IncrementalIdGenerator()))
+		: this(address, () => ServicesRegistry.AdapterProvider.CreateTransportAdapter(new IncrementalIdGenerator()), true)
 	{
 	}
 
@@ -115,35 +156,31 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 	/// </summary>
 	/// <param name="address">Server address.</param>
 	/// <param name="adapter">Message adapter.</param>
-	public RemoteMarketDataDrive(EndPoint address, IAsyncMessageAdapter adapter)
-		: this(address, adapter.TypedClone)
+	public RemoteMarketDataDrive(EndPoint address, IMessageAdapter adapter)
+		: this(address, adapter is null ? throw new ArgumentNullException(nameof(adapter)) : () => adapter, false)
 	{
-		if (adapter is null)
-			throw new ArgumentNullException(nameof(adapter));
 	}
 
-	private RemoteMarketDataDrive(EndPoint address, Func<IAsyncMessageAdapter> createAdapter)
+	private RemoteMarketDataDrive(EndPoint address, Func<IMessageAdapter> adapterFactory, bool ownAdapter)
 	{
-		Address = address;
-		_createAdapter = createAdapter ?? throw new ArgumentNullException(nameof(createAdapter));
-	}
-
-	private void ResetClient()
-	{
-		lock (_clientSync)
-		{
-			_client?.Dispose();
-			_client = null;
-		}
+		_adapter = new(adapterFactory ?? throw new ArgumentNullException(nameof(adapterFactory)));
+		_ownAdapter = ownAdapter;
+		Address = address ?? throw new ArgumentNullException(nameof(address));
 	}
 
 	/// <inheritdoc />
 	protected override void DisposeManaged()
 	{
-		ResetClient();
+		Client?.Dispose();
+
+		if (_ownAdapter && _adapter.IsValueCreated)
+			_adapter.Value.Dispose();
 
 		base.DisposeManaged();
 	}
+
+	private RemoteStorageClient _client;
+	private RemoteStorageClient Client => _client ??= CreateClient();
 
 	/// <summary>
 	/// Information about the login and password for access to remote storage.
@@ -213,11 +250,6 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 	}
 
 	/// <summary>
-	/// Enable binary mode.
-	/// </summary>
-	public bool IsBinaryEnabled { get; set; }
-
-	/// <summary>
 	/// Logs.
 	/// </summary>
 	public ILogSource Logs { get; set; }
@@ -235,16 +267,12 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 		}
 	}
 
-	/// <summary>
-	/// Cache.
-	/// </summary>
-	public RemoteStorageCache Cache { get; set; }
-
 	private RemoteStorageClient CreateClient()
 	{
-		var adapter = _createAdapter();
+		var adapter = _adapter.Value;
 
-		((IAddressAdapter<EndPoint>)adapter).Address = Address;
+		if (adapter is IAddressAdapter<EndPoint> addressAdapter)
+			addressAdapter.Address = Address;
 
 		var login = Credentials.Email.IsEmpty("stocksharp");
 
@@ -260,32 +288,18 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 			la.Password = Credentials.Password;
 		}
 
-		if (adapter is IBinaryAdapter ba)
-		{
-			ba.IsBinaryEnabled = IsBinaryEnabled;
-		}
-
 		adapter.Parent ??= Logs ?? ServicesRegistry.LogManager?.Application;
 
-		return new(adapter, Cache, SecurityBatchSize, Timeout);
-	}
-
-	private RemoteStorageClient EnsureGetClient()
-	{
-		lock (_clientSync)
-		{
-			_client ??= CreateClient();
-			return _client;
-		}
+		return new(adapter, SecurityBatchSize);
 	}
 
 	/// <inheritdoc />
-	public override IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync(CancellationToken cancellationToken)
-		=> EnsureGetClient().GetAvailableSecuritiesAsync(cancellationToken);
+	public override IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync()
+		=> Client.GetAvailableSecuritiesAsync();
 
 	/// <inheritdoc />
-	public override ValueTask<IEnumerable<DataType>> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format, CancellationToken cancellationToken)
-		=> EnsureGetClient().GetAvailableDataTypesAsync(securityId, format, cancellationToken);
+	public override IAsyncEnumerable<DataType> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format)
+		=> Client.GetAvailableDataTypesAsync(securityId, format);
 
 	/// <inheritdoc />
 	public override IMarketDataStorageDrive GetStorageDrive(SecurityId securityId, DataType dataType, StorageFormats format)
@@ -299,38 +313,34 @@ public class RemoteMarketDataDrive : BaseMarketDataDrive
 
 	/// <inheritdoc />
 	public override ValueTask VerifyAsync(CancellationToken cancellationToken)
-		=> CreateClient().VerifyAsync(cancellationToken);
+		=> Client.VerifyAsync(cancellationToken);
 
 	/// <inheritdoc />
-	public override IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider, CancellationToken cancellationToken)
-		=> EnsureGetClient().LookupSecuritiesAsync(criteria, securityProvider, cancellationToken);
+	public override IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider)
+		=> Client.LookupSecuritiesAsync(criteria, securityProvider);
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
-		Credentials.Load(storage, nameof(Credentials));
+		await Credentials.LoadAsync(storage, nameof(Credentials), cancellationToken);
 
 		TargetCompId = storage.GetValue(nameof(TargetCompId), TargetCompId);
 		SecurityBatchSize = storage.GetValue(nameof(SecurityBatchSize), SecurityBatchSize);
 		Timeout = storage.GetValue(nameof(Timeout), Timeout);
-		IsBinaryEnabled = storage.GetValue(nameof(IsBinaryEnabled), IsBinaryEnabled);
-
-		ResetClient();
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage
-			.Set(nameof(Credentials), Credentials.Save())
+			.Set(nameof(Credentials), await Credentials.SaveAsync(cancellationToken))
 			.Set(nameof(TargetCompId), TargetCompId)
 			.Set(nameof(SecurityBatchSize), SecurityBatchSize)
-			.Set(nameof(Timeout), Timeout)
-			.Set(nameof(IsBinaryEnabled), IsBinaryEnabled);
+			.Set(nameof(Timeout), Timeout);
 		;
 	}
 }

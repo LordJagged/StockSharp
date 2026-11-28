@@ -3,14 +3,13 @@ namespace StockSharp.Messages;
 /// <summary>
 /// Message channel, based on the queue and operate within a single process.
 /// </summary>
-public class InMemoryMessageChannel : IMessageChannel
+public class InMemoryMessageChannel : Disposable, IMessageChannel
 {
 	private readonly IMessageQueue _queue;
 	private readonly Action<Exception> _errorHandler;
 
-	private readonly SyncObject _suspendLock = new();
-
-	private int _version;
+	private CancellationTokenSource _cancellationTokenSource;
+	private Task _processingTask;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="InMemoryMessageChannel"/>.
@@ -42,18 +41,6 @@ public class InMemoryMessageChannel : IMessageChannel
 	public int MessageCount => _queue.Count;
 
 	/// <summary>
-	/// Max message queue count.
-	/// </summary>
-	/// <remarks>
-	/// The default value is -1, which corresponds to the size without limitations.
-	/// </remarks>
-	public int MaxMessageCount
-	{
-		get => _queue.MaxSize;
-		set => _queue.MaxSize = value;
-	}
-
-	/// <summary>
 	/// The channel cannot be opened.
 	/// </summary>
 	public bool Disabled { get; set; }
@@ -67,6 +54,9 @@ public class InMemoryMessageChannel : IMessageChannel
 		private set
 		{
 			if (_state == value)
+				return;
+
+			if (!_state.ValidateChannelState(value))
 				return;
 
 			_state = value;
@@ -83,67 +73,117 @@ public class InMemoryMessageChannel : IMessageChannel
 		if (Disabled)
 			return;
 
-		State = ChannelStates.Started;
+		if (State == ChannelStates.Started || State == ChannelStates.Starting)
+			return;
+
+		// Close previous task if exists
+		if (_processingTask != null)
+		{
+			_cancellationTokenSource?.Cancel();
+
+			try
+			{
+				_processingTask.Wait(TimeSpan.FromSeconds(1));
+			}
+			catch (AggregateException)
+			{
+			}
+
+			_cancellationTokenSource?.Dispose();
+		}
+
+		State = ChannelStates.Starting;
 		_queue.Open();
 
-		var version = Interlocked.Increment(ref _version);
+		_cancellationTokenSource = new();
 
-		ThreadingHelper
-			.Thread(() => Do.Invariant(() =>
+		State = ChannelStates.Started;
+		_processingTask = ProcessMessagesAsync(_cancellationTokenSource.Token);
+	}
+
+	private async Task ProcessMessagesAsync(CancellationToken cancellationToken)
+	{
+		try
+		{
+			await foreach (var message in _queue.ReadAllAsync(cancellationToken).NoWait())
 			{
-				while (this.IsOpened())
+				var state = State;
+
+				if (state != ChannelStates.Started)
 				{
-					try
+					// Wait while suspended
+					while (state == ChannelStates.Suspended || state == ChannelStates.Suspending)
 					{
-						if (!_queue.TryDequeue(out var message))
-							break;
+						if (cancellationToken.IsCancellationRequested)
+							return;
 
-						if (State == ChannelStates.Suspended)
-						{
-							_suspendLock.Wait();
-
-							if (!this.IsOpened())
-								break;
-						}
-
-						if (_version != version)
-							break;
-
-						NewOutMessage?.Invoke(message);
+						await Task.Delay(10, cancellationToken);
+						state = State;
 					}
-					catch (Exception ex)
-					{
-						_errorHandler(ex);
-					}
+
+					if (state == ChannelStates.Stopping || state == ChannelStates.Stopped)
+						break;
 				}
 
-				State = ChannelStates.Stopped;
-			}))
-			.Name($"{Name} channel thread.")
-			//.Culture(CultureInfo.InvariantCulture)
-			.Launch();
+				try
+				{
+					await NewOutMessageAsync.InvokeAsync(message, cancellationToken);
+				}
+				catch (Exception ex)
+				{
+					_errorHandler(ex);
+				}
+			}
+		}
+		catch (Exception ex)
+		{
+			if (!cancellationToken.IsCancellationRequested)
+				_errorHandler(ex);
+		}
+		finally
+		{
+			State = ChannelStates.Stopped;
+		}
 	}
 
 	/// <inheritdoc />
 	public void Close()
 	{
+		if (State == ChannelStates.Stopped || State == ChannelStates.Stopping)
+			return;
+
 		State = ChannelStates.Stopping;
 
+		_cancellationTokenSource?.Cancel();
 		_queue.Close();
+
+		try
+		{
+			_processingTask?.Wait(TimeSpan.FromSeconds(5));
+		}
+		catch (AggregateException)
+		{
+			// Ignore cancellation exceptions
+		}
+
+		// Clear queue only after processing task has stopped
 		_queue.Clear();
 
-		_suspendLock.Pulse();
+		_cancellationTokenSource?.Dispose();
+		_cancellationTokenSource = null;
+		_processingTask = null;
 	}
 
 	void IMessageChannel.Suspend()
 	{
+		State = ChannelStates.Suspending;
 		State = ChannelStates.Suspended;
 	}
 
 	void IMessageChannel.Resume()
 	{
+		State = ChannelStates.Starting;
 		State = ChannelStates.Started;
-		_suspendLock.PulseAll();
 	}
 
 	void IMessageChannel.Clear()
@@ -151,52 +191,30 @@ public class InMemoryMessageChannel : IMessageChannel
 		_queue.Clear();
 	}
 
-	/// <inheritdoc />
-	public bool SendInMessage(Message message)
+	ValueTask IMessageTransport.SendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (!this.IsOpened())
 		{
 			//throw new InvalidOperationException();
-			return false;
+			return default;
 		}
 
-		if (State == ChannelStates.Suspended)
-		{
-			_suspendLock.Wait();
-
-			if (!this.IsOpened())
-				return false;
-		}
-
-		_queue.Enqueue(message);
-
-		return true;
+		return _queue.Enqueue(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public event Action<Message> NewOutMessage;
+	public event Func<Message, CancellationToken, ValueTask> NewOutMessageAsync;
 
-	/// <summary>
-	/// Create a copy of <see cref="InMemoryMessageChannel"/>.
-	/// </summary>
-	/// <returns>Copy.</returns>
+	/// <inheritdoc />
 	public virtual IMessageChannel Clone()
-	{
-		return new InMemoryMessageChannel(_queue, Name, _errorHandler)
-		{
-			MaxMessageCount = MaxMessageCount,
-		};
-	}
+		=> new InMemoryMessageChannel(_queue.Clone(), Name, _errorHandler);
 
-	object ICloneable.Clone()
-	{
-		return Clone();
-	}
+	object ICloneable.Clone() => Clone();
 
-	void IDisposable.Dispose()
+	/// <inheritdoc />
+	protected override void DisposeManaged()
 	{
 		Close();
-
-		GC.SuppressFinalize(this);
+		base.DisposeManaged();
 	}
 }

@@ -121,6 +121,8 @@ public class OptionsQuotingDiagramElement : OptionsBaseModelDiagramElement<IBlac
 	/// <inheritdoc />
 	protected override void ProcessModel(DiagramSocketValue value)
 	{
+		base.ProcessModel(value);
+
 		if (_volume is null)
 			return;
 
@@ -133,6 +135,9 @@ public class OptionsQuotingDiagramElement : OptionsBaseModelDiagramElement<IBlac
 			OptionsQuotingTypes.TheorPrice => new TheorPriceQuotingBehavior(new(Min ?? 0, Max ?? decimal.MaxValue)),
 			_ => throw new InvalidOperationException(QuotingType.ToString()),
 		};
+
+		// Dispose old processor before creating new one
+		OnProcessorFinished(true);
 
 		_processor = new(behavior, Strategy.Security, Strategy.Portfolio, QuotingSide, _volume.Value, Strategy.Volume, default, Strategy, Strategy, Strategy, Strategy, Strategy, Strategy.IsFormedAndOnlineAndAllowTrading, true, false)
 		{

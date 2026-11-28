@@ -1,16 +1,15 @@
 namespace StockSharp.Algo.Storages;
 
-using Ecng.Linq;
-
 /// <summary>
 /// The interface for access to the storage of information on instruments.
 /// </summary>
 public interface ISecurityStorage : ISecurityProvider
 {
 	/// <summary>
-	/// Sync object.
+	/// Enter sync scope.
 	/// </summary>
-	SyncObject SyncRoot { get; }
+	/// <returns>Sync scope.</returns>
+	Lock.Scope EnterScope();
 
 	/// <summary>
 	/// Save security.
@@ -71,7 +70,7 @@ public class InMemorySecurityStorage : ISecurityStorage
 		_underlying = underlying ?? throw new ArgumentNullException(nameof(underlying));
 	}
 
-	SyncObject ISecurityStorage.SyncRoot => _inner.SyncRoot;
+	Lock.Scope ISecurityStorage.EnterScope() => _inner.EnterScope();
 
 	int ISecurityProvider.Count => _inner.Count;
 
@@ -106,23 +105,33 @@ public class InMemorySecurityStorage : ISecurityStorage
 
 		if (criteria.IsLookupAll())
 		{
-			_inner.Clear();
+			using (_inner.EnterScope())
+			{
+				if (_inner.Count == 0)
+					return default;
+
+				_inner.Clear();
+			}
+
 			Cleared?.Invoke();
 			return default;
 		}
 
-		Security[] toDelete;
+		Security[] removed;
 
-		lock (_inner.SyncRoot)
+		using (_inner.EnterScope())
 		{
-			toDelete = [.. _inner.Values.Filter(criteria)];
+			removed = [.. _inner.Values.Filter(criteria)];
 
-			foreach (var security in toDelete)
+			foreach (var security in removed)
 				_inner.Remove(security.ToSecurityId());
 		}
 
 		cancellationToken.ThrowIfCancellationRequested();
-		Removed?.Invoke(toDelete);
+
+		if (removed is { Length: > 0 })
+			Removed?.Invoke(removed);
+
 		return default;
 	}
 
@@ -132,42 +141,41 @@ public class InMemorySecurityStorage : ISecurityStorage
 		if (securities is null)
 			throw new ArgumentNullException(nameof(securities));
 
-		ISet<Security> toDelete = null;
+		HashSet<Security> removed = null;
 
-		lock (_inner.SyncRoot)
+		using (_inner.EnterScope())
 		{
 			foreach (var security in securities)
 			{
 				if (!_inner.Remove(security.ToSecurityId()))
-				{
-					toDelete ??= securities.ToSet();
+					continue;
 
-					toDelete.Remove(security);
-				}
+				removed ??= [];
+				removed.Add(security);
 			}
 		}
 
 		cancellationToken.ThrowIfCancellationRequested();
-		Removed?.Invoke(toDelete);
+
+		if (removed is { Count: > 0 })
+			Removed?.Invoke(removed);
+
 		return default;
 	}
 
 	/// <inheritdoc />
-	public IAsyncEnumerable<Security> LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
-		=> _inner.SyncGet(d => d.Values.Filter(criteria).ToArray()).Concat(_underlying.Lookup(criteria)).Distinct().ToAsyncEnumerable2(cancellationToken);
+	public IAsyncEnumerable<Security> LookupAsync(SecurityLookupMessage criteria)
+		=> _inner.SyncGet(d => d.Values.Filter(criteria).ToArray()).ToAsyncEnumerable().Concat(_underlying.LookupAsync(criteria)).Distinct();
 
 	/// <inheritdoc />
-	public ValueTask<Security> LookupByIdAsync(SecurityId id, CancellationToken cancellationToken)
-		=> new(_inner.TryGetValue(id) ?? _underlying.LookupById(id));
+	public async ValueTask<Security> LookupByIdAsync(SecurityId id, CancellationToken cancellationToken)
+		=> _inner.TryGetValue(id) ?? await _underlying.LookupByIdAsync(id, cancellationToken);
 
 	async ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
 		=> (await LookupByIdAsync(id, cancellationToken))?.ToMessage();
 
-	async IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, [EnumeratorCancellation]CancellationToken cancellationToken)
-	{
-		await foreach (var s in LookupAsync(criteria, cancellationToken).WithEnforcedCancellation(cancellationToken))
-			yield return s.ToMessage();
-	}
+	IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria)
+		=> LookupAsync(criteria).Select(s => s.ToMessage());
 
 	/// <inheritdoc />
 	public ValueTask SaveAsync(Security security, bool forced, CancellationToken cancellationToken)
@@ -177,8 +185,12 @@ public class InMemorySecurityStorage : ISecurityStorage
 
 		cancellationToken.ThrowIfCancellationRequested();
 
-		if (_inner.TryAdd2(security.ToSecurityId(), security))
+		var id = security.ToSecurityId();
+
+		if (_inner.TryAdd2(id, security))
 			Added?.Invoke([security]);
+		else if (forced)
+			_inner[id] = security;
 
 		return default;
 	}

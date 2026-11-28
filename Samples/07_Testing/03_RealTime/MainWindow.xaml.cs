@@ -11,6 +11,7 @@ using Ecng.Serialization;
 using Ecng.Xaml;
 using Ecng.Configuration;
 using Ecng.Logging;
+using Ecng.IO;
 
 using DevExpress.Xpf.Editors;
 
@@ -38,6 +39,7 @@ public partial class MainWindow
 	private Security _security;
 	private SecurityId _securityId;
 	private DataType _tempCandleSub; // used to determine if chart settings have changed and new chart is needed
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	private static readonly string _settingsFile = $"connection{Paths.DefaultSettingsExt}";
 
@@ -72,6 +74,32 @@ public partial class MainWindow
 		GuiDispatcher.GlobalDispatcher.AddPeriodicalAction(ProcessCandles);
 	}
 
+	private async void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+
+		try
+		{
+			if (_settingsFile.IsConfigExists(_fileSystem))
+			{
+				var settings = await _settingsFile.DeserializeAsync<SettingsStorage>(_fileSystem, default);
+
+				var ctx = new ContinueOnExceptionContext();
+				ctx.Error += ex => ex.LogError();
+
+				using (ctx.ToScope())
+					if (settings is not null)
+						await _realConnector.LoadAsync(settings, default);
+			}
+		}
+		catch (Exception ex)
+		{
+			ex.LogError();
+		}
+
+		SecurityPicker.SecurityProvider = await FilterableSecurityProvider.CreateAsync(_realConnector, default);
+	}
+
 	private void InitRealConnector()
 	{
 		_realConnector.OrderReceived += (s, o) => OrderGrid.Orders.TryAdd(o);
@@ -88,22 +116,6 @@ public partial class MainWindow
 
 		ConfigManager.RegisterService<IMessageAdapterProvider>(new InMemoryMessageAdapterProvider(_realConnector.Adapter.InnerAdapters));
 
-		try
-		{
-			if (_settingsFile.IsConfigExists())
-			{
-				var ctx = new ContinueOnExceptionContext();
-				ctx.Error += ex => ex.LogError();
-
-				using (ctx.ToScope())
-					_realConnector.LoadIfNotNull(_settingsFile.Deserialize<SettingsStorage>());
-			}
-		}
-		catch
-		{
-		}
-
-		SecurityPicker.SecurityProvider = new FilterableSecurityProvider(_realConnector);
 	}
 
 	private void InitEmuConnector()
@@ -203,12 +215,12 @@ public partial class MainWindow
 		base.OnClosing(e);
 	}
 
-	private void SettingsClick(object sender, RoutedEventArgs e)
+	private async void SettingsClick(object sender, RoutedEventArgs e)
 	{
-		if (!_realConnector.Configure(this))
+		if (!await _realConnector.ConfigureAsync(this, default))
 			return;
 
-		_realConnector.Save().Serialize(_settingsFile);
+		await (await _realConnector.SaveAsync(default)).SerializeAsync(_fileSystem, _settingsFile, true, default);
 		InitEmuConnector();
 	}
 

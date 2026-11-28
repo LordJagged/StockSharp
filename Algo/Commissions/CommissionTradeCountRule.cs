@@ -40,35 +40,43 @@ public class CommissionTradeCountRule : CommissionRule
 	/// <inheritdoc />
 	public override void Reset()
 	{
-		_currentCount = 0;
+		using (EnterScope())
+			_currentCount = 0;
+
 		base.Reset();
 	}
 
 	/// <inheritdoc />
-	public override decimal? Process(ExecutionMessage message)
+	protected override ValueTask<decimal?> OnProcessAsync(ExecutionMessage message, CancellationToken cancellationToken)
+		=> new(Calculate(message));
+
+	private decimal? Calculate(ExecutionMessage message)
 	{
 		if (!message.HasTradeInfo())
 			return null;
 
-		if (++_currentCount < Count)
-			return null;
+		using (EnterScope())
+		{
+			if (++_currentCount < Count)
+				return null;
 
-		_currentCount = 0;
-		return (decimal)Value;
+			_currentCount = 0;
+			return (decimal)Value;
+		}
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(Count), Count);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		Count = storage.GetValue<int>(nameof(Count));
 	}

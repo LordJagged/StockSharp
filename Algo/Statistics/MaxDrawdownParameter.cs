@@ -33,21 +33,21 @@ public class MaxDrawdownParameter : BasePnLStatisticParameter<decimal>
 	public override void Add(DateTime marketTime, decimal pnl, decimal? commission)
 	{
 		// baseline cannot be below zero to properly account first negative pnl as drawdown from zero
-		MaxEquity = Math.Max(MaxEquity, pnl);
-		Value = Math.Max(Value, MaxEquity - pnl);
+		MaxEquity = MaxEquity.Max(pnl);
+		Value = Value.Max(MaxEquity - pnl);
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.Set("MaxEquity", MaxEquity);
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		MaxEquity = storage.GetValue<decimal>("MaxEquity");
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 	}
 }

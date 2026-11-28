@@ -61,24 +61,27 @@ public abstract class RiskTransactionCommissionRule : RiskRule
 
 		_totalCommission += commission;
 
-		if (Commission >= 0)
+		if (Commission == 0)
+			return false; // No limit when Commission is 0
+
+		if (Commission > 0)
 			return _totalCommission >= Commission;
 		else
 			return _totalCommission <= Commission;
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.Set(nameof(Commission), Commission);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		Commission = storage.GetValue<decimal>(nameof(Commission));
 	}

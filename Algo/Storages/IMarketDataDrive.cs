@@ -13,9 +13,8 @@ public interface IMarketDataStorageDrive
 	/// <summary>
 	/// To get all the dates for which market data are recorded.
 	/// </summary>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Available dates.</returns>
-	ValueTask<IEnumerable<DateTime>> GetDatesAsync(CancellationToken cancellationToken);
+	IAsyncEnumerable<DateTime> GetDatesAsync();
 
 	/// <summary>
 	/// To delete cache-files, containing information on available time ranges.
@@ -48,13 +47,13 @@ public interface IMarketDataStorageDrive
 	/// <param name="readOnly">Get stream in read mode only.</param>
 	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Data in the format of StockSharp storage. If no data exists, <see cref="Stream.Null"/> will be returned.</returns>
-	ValueTask<Stream> LoadStreamAsync(DateTime date, bool readOnly = false, CancellationToken cancellationToken = default);
+	ValueTask<Stream> LoadStreamAsync(DateTime date, bool readOnly, CancellationToken cancellationToken);
 }
 
 /// <summary>
 /// The interface, describing the storage (database, file etc.).
 /// </summary>
-public interface IMarketDataDrive : IPersistable, IDisposable
+public interface IMarketDataDrive : IAsyncPersistable, IDisposable
 {
 	/// <summary>
 	/// Path to market data.
@@ -64,18 +63,16 @@ public interface IMarketDataDrive : IPersistable, IDisposable
 	/// <summary>
 	/// Get all available instruments.
 	/// </summary>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Available instruments.</returns>
-	IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync(CancellationToken cancellationToken);
+	IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync();
 
 	/// <summary>
 	/// Get all available data types.
 	/// </summary>
 	/// <param name="securityId">Instrument identifier.</param>
 	/// <param name="format">Format type.</param>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Data types.</returns>
-	ValueTask<IEnumerable<DataType>> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format, CancellationToken cancellationToken);
+	IAsyncEnumerable<DataType> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format);
 
 	/// <summary>
 	/// To get the storage for <see cref="IMarketDataStorage"/>.
@@ -98,9 +95,8 @@ public interface IMarketDataDrive : IPersistable, IDisposable
 	/// </summary>
 	/// <param name="criteria">Message security lookup for specified criteria.</param>
 	/// <param name="securityProvider">The provider of information about instruments.</param>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>The sequence of found instruments.</returns>
-	IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider, CancellationToken cancellationToken);
+	IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider);
 }
 
 /// <summary>
@@ -119,10 +115,10 @@ public abstract class BaseMarketDataDrive : Disposable, IMarketDataDrive
 	public abstract string Path { get; set; }
 
 	/// <inheritdoc />
-	public abstract IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync(CancellationToken cancellationToken);
+	public abstract IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync();
 
 	/// <inheritdoc />
-	public abstract ValueTask<IEnumerable<DataType>> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format, CancellationToken cancellationToken);
+	public abstract IAsyncEnumerable<DataType> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format);
 
 	/// <inheritdoc />
 	public abstract IMarketDataStorageDrive GetStorageDrive(SecurityId securityId, DataType dataType, StorageFormats format);
@@ -131,24 +127,32 @@ public abstract class BaseMarketDataDrive : Disposable, IMarketDataDrive
 	public abstract ValueTask VerifyAsync(CancellationToken cancellationToken);
 
 	/// <inheritdoc />
-	public abstract IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider, CancellationToken cancellationToken);
+	public abstract IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider);
 
 	/// <summary>
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public virtual void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public virtual Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		Path = storage.GetValue<string>(nameof(Path));
+
+		return Task.CompletedTask;
 	}
 
 	/// <summary>
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public virtual void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public virtual Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.SetValue(nameof(Path), Path);
+
+		return Task.CompletedTask;
 	}
 
 	/// <inheritdoc />

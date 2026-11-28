@@ -8,7 +8,7 @@ using Ecng.Net;
 /// <summary>
 /// <see cref="IMarketDataDrive"/> cache.
 /// </summary>
-public class DriveCache : Disposable, IPersistable
+public class DriveCache : Disposable, IAsyncPersistable
 {
 	private class PathComparer : IEqualityComparer<PathPair>
 	{
@@ -38,12 +38,15 @@ public class DriveCache : Disposable, IPersistable
 	}
 
 	private readonly CachedSynchronizedDictionary<PathPair, IMarketDataDrive> _drives = new(new PathComparer());
+	private readonly IFileSystem _fileSystem;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="DriveCache"/>.
 	/// </summary>
-	public DriveCache()
+	/// <param name="fileSystem">File system abstraction.</param>
+	public DriveCache(IFileSystem fileSystem)
 	{
+		_fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
 	}
 
 	/// <summary>
@@ -111,7 +114,7 @@ public class DriveCache : Disposable, IPersistable
 			IMarketDataDrive drive;
 
 			if (pair.Item2 == null)
-				drive = new LocalMarketDataDrive(path);
+				drive = new LocalMarketDataDrive(_fileSystem, path);
 			else
 				drive = new RemoteMarketDataDrive(pair.Item2);
 
@@ -149,14 +152,16 @@ public class DriveCache : Disposable, IPersistable
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		var drives = storage
-			.GetValue<IEnumerable<SettingsStorage>>(nameof(Drives))
-			.Select(s => s.LoadEntire<IMarketDataDrive>())
-			.ToArray();
+		var drives = new List<IMarketDataDrive>();
 
-		lock (_drives.SyncRoot)
+		foreach (var s in storage.GetValue<IEnumerable<SettingsStorage>>(nameof(Drives)))
+			drives.Add(await s.LoadEntireAsync<IMarketDataDrive>(cancellationToken));
+
+		using (_drives.EnterScope())
 		{
 			foreach (var drive in drives)
 				_drives.TryAdd2(CreatePair(drive.Path), drive);
@@ -167,9 +172,16 @@ public class DriveCache : Disposable, IPersistable
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		storage.SetValue(nameof(Drives), Drives.Select(s => s.SaveEntire(false)).ToArray());
+		var drives = new List<SettingsStorage>();
+
+		foreach (var drive in Drives)
+			drives.Add(await drive.SaveEntireAsync(false, cancellationToken));
+
+		storage.SetValue(nameof(Drives), drives.ToArray());
 	}
 
 	/// <summary>

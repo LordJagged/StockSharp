@@ -1,12 +1,16 @@
 ﻿namespace StockSharp.Samples.Candles.CombineHistoryRealtime;
 
 using System;
+using System.ComponentModel;
 using System.Windows;
-using System.IO;
+using System.Windows.Threading;
 
 using Ecng.Common;
 using Ecng.Serialization;
 using Ecng.Configuration;
+using Ecng.ComponentModel;
+using Ecng.Logging;
+using Ecng.IO;
 
 using StockSharp.Configuration;
 using StockSharp.Algo;
@@ -27,35 +31,79 @@ public partial class MainWindow
 	private const string _connectorFile = "ConnectorFile.json";
 
 	private readonly string _pathHistory = Paths.HistoryDataPath;
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	private Subscription _subscription;
 	private ChartCandleElement _candleElement;
+
+	private readonly ChannelExecutor _executor;
+	private bool _isClosing;
+	private bool _isReleased;
+
 	public MainWindow()
 	{
 		InitializeComponent();
-		var entityRegistry = new CsvEntityRegistry(_pathHistory);
+
+		_executor = TimeSpan.FromSeconds(1).CreateExecutorAndRun(ex => ex.LogError());
+
+		var entityRegistry = new CsvEntityRegistry(_fileSystem, _pathHistory, _executor);
 		var storageRegistry = new StorageRegistry
 		{
-			DefaultDrive = new LocalMarketDataDrive(_pathHistory)
+			DefaultDrive = new LocalMarketDataDrive(_fileSystem, _pathHistory)
 		};
-		_connector = new Connector(entityRegistry.Securities, entityRegistry.PositionStorage, new InMemoryExchangeInfoProvider(), storageRegistry, new SnapshotRegistry("SnapshotRegistry"));
+		_connector = new Connector(entityRegistry.Securities, entityRegistry.PositionStorage, new InMemoryExchangeInfoProvider(), storageRegistry, new SnapshotRegistry(_fileSystem, "SnapshotRegistry"));
 
 		// registering all connectors
 		ConfigManager.RegisterService<IMessageAdapterProvider>(new InMemoryMessageAdapterProvider(_connector.Adapter.InnerAdapters));
 
-		if (File.Exists(_connectorFile))
-		{
-			_connector.Load(_connectorFile.Deserialize<SettingsStorage>());
-		}
 
 		CandleDataTypeEdit.DataType = TimeSpan.FromMinutes(5).TimeFrame();
 	}
 
-	private void Setting_Click(object sender, RoutedEventArgs e)
+	private async void OnLoaded(object sender, RoutedEventArgs e)
 	{
-		if (_connector.Configure(this))
+		ThemeExtensions.ApplyDefaultTheme();
+
+		if (_fileSystem.FileExists(_connectorFile))
+			await _connector.LoadAsync(await _connectorFile.DeserializeAsync<SettingsStorage>(_fileSystem, default), default);
+	}
+
+	protected override async void OnClosing(CancelEventArgs e)
+	{
+		if (_isReleased)
 		{
-			_connector.Save().Serialize(_connectorFile);
+			base.OnClosing(e);
+			return;
+		}
+
+		// the window stays open until the queued writes are on the disk
+		e.Cancel = true;
+
+		if (_isClosing)
+			return;
+
+		_isClosing = true;
+		IsEnabled = false;
+
+		try
+		{
+			await _executor.DisposeAsync();
+		}
+		finally
+		{
+			_isReleased = true;
+
+			// a window refuses Close while it is still handling the first attempt to close it
+			await Dispatcher.Yield();
+			Close();
+		}
+	}
+
+    private async void Setting_Click(object sender, RoutedEventArgs e)
+	{
+		if (await _connector.ConfigureAsync(this, default))
+		{
+			await (await _connector.SaveAsync(default)).SerializeAsync(_fileSystem, _connectorFile, true, default);
 		}
 	}
 
@@ -80,7 +128,7 @@ public partial class MainWindow
 		{
 			MarketData =
 			{
-				From = DateTime.Today.AddDays(-720),
+				From = DateTime.UtcNow.Date.AddDays(-720),
 				BuildMode = MarketDataBuildModes.LoadAndBuild,
 			}
 		};

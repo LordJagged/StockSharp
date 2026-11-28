@@ -55,6 +55,8 @@ public class OptionsPositionChartDiagramElement : OptionsBaseModelDiagramElement
 	/// <inheritdoc />
 	protected override void ProcessModel(DiagramSocketValue value)
 	{
+		base.ProcessModel(value);
+
 		if (_chart is null)
 			return;
 
@@ -75,6 +77,9 @@ public class OptionsPositionChartDiagramElement : OptionsBaseModelDiagramElement
 
 	private void Refresh(DiagramSocketValue value)
 	{
+		if (_assetPrice is null)
+			return;
+
 		_chart.Refresh(_assetPrice.Value, value.Time);
 	}
 }

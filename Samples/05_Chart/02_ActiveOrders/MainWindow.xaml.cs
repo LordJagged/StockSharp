@@ -2,6 +2,7 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Collections.ObjectModel;
@@ -14,6 +15,7 @@ using Ecng.Common;
 using Ecng.Xaml;
 using Ecng.Configuration;
 using Ecng.Serialization;
+using Ecng.IO;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Candles;
@@ -27,7 +29,7 @@ using StockSharp.Charting;
 
 public partial class MainWindow
 {
-	private readonly ObservableCollection<Order> _orders = new();
+	private readonly ObservableCollection<Order> _orders = [];
 
 	private IChartArea _area;
 	private IChartCandleElement _candleElement;
@@ -35,10 +37,11 @@ public partial class MainWindow
 	private TimeFrameCandleMessage _candle;
 
 	private readonly DispatcherTimer _chartUpdateTimer = new();
-	private readonly SynchronizedDictionary<DateTime, TimeFrameCandleMessage> _updatedCandles = new();
-	private readonly CachedSynchronizedList<TimeFrameCandleMessage> _allCandles = new();
+	private readonly SynchronizedDictionary<DateTime, TimeFrameCandleMessage> _updatedCandles = [];
+	private readonly CachedSynchronizedList<TimeFrameCandleMessage> _allCandles = [];
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
-	private const decimal _priceStep = 0.01m;
+	private const decimal _priceStep = 0.0001m;
 	private const int _timeframe = 1;
 
 	private bool NeedToDelay => DelayCtrl.IsChecked == true;
@@ -48,14 +51,17 @@ public partial class MainWindow
 
 	private readonly Security _security = new()
 	{
-		Id = "SBER@TQBR",
+		Id = Paths.HistoryDefaultSecurity,
 		PriceStep = _priceStep,
-		Board = ExchangeBoard.Micex
+		Board = ExchangeBoard.Binance,
 	};
 
 	private readonly PortfolioDataSource _portfolios;
 
-	private readonly IdGenerator _idGenerator = new IncrementalIdGenerator();
+	private readonly IncrementalIdGenerator _idGenerator = new();
+
+	private readonly Lock _loadLock = new();
+	private CancellationTokenSource _loadCts;
 
 	public MainWindow()
 	{
@@ -80,8 +86,20 @@ public partial class MainWindow
 
 	private void OnLoaded(object sender, RoutedEventArgs routedEventArgs)
 	{
+		ThemeExtensions.ApplyDefaultTheme();
+
+		// Cancel any previous loading operation and create a fresh token
+		using (_loadLock.EnterScope())
+		{
+			_loadCts?.Cancel();
+			_loadCts?.Dispose();
+			_loadCts = new();
+		}
+
 		InitCharts();
-		LoadData(Paths.HistoryDataPath);
+
+		// start load with new cancellation token
+		_ = LoadDataAsync(Paths.HistoryDataPath, _loadCts.Token);
 	}
 
 	private void InitCharts()
@@ -109,68 +127,68 @@ public partial class MainWindow
 		Chart.AddElement(_area, _activeOrdersElement);
 	}
 
-	private void LoadData(string path)
+	// Reworked to be cancellable and safe for multiple OnLoaded calls
+	private Task LoadDataAsync(string path, CancellationToken token)
 	{
-		_candle = null;
-		_allCandles.Clear();
-
-		Chart.Reset(new IChartElement[] { _candleElement, _activeOrdersElement });
+		// Reset UI state synchronously
+		this.GuiAsync(() =>
+		{
+			_candle = null;
+			_allCandles.Clear();
+			_updatedCandles.Clear();
+			Chart.Reset([_candleElement, _activeOrdersElement]);
+			Chart.IsAutoRange = true;
+		});
 
 		var storage = new StorageRegistry();
-
 		var maxDays = 2;
 
-		//BusyIndicator.IsBusy = true;
-
-		Chart.IsAutoRange = true;
-
-		Task.Factory.StartNew(() =>
+		return Task.Run(async () =>
 		{
-			var date = DateTime.MinValue;
-
-			foreach (var tick in storage.GetTickMessageStorage(_security.ToSecurityId(), new LocalMarketDataDrive(path)).Load())
+			try
 			{
-				AppendTick(tick);
+				var date = DateTime.MinValue;
 
-				if (date == tick.ServerTime.Date)
-					continue;
+				await foreach (var tick in storage.GetTickMessageStorage(_security.ToSecurityId(), new LocalMarketDataDrive(_fileSystem, path)).LoadAsync(null, null).WithEnforcedCancellation(token))
+				{
+					if (token.IsCancellationRequested)
+						break;
 
-				date = tick.ServerTime.Date;
+					AppendTick(tick);
 
-				//var str = date.To<string>();
-				//this.GuiAsync(() => BusyIndicator.BusyContent = str);
+					if (date == tick.ServerTime.Date)
+						continue;
 
-				maxDays--;
+					date = tick.ServerTime.Date;
 
-				if (maxDays == 0)
-					break;
+					maxDays--;
+
+					if (maxDays == 0)
+						break;
+				}
 			}
-		})
-		.ContinueWith(t =>
-		{
-			if (t.Exception != null)
-				Error(t.Exception.Message);
-
-			this.GuiAsync(() =>
+			catch (OperationCanceledException)
 			{
-				//BusyIndicator.IsBusy = false;
-				Chart.IsAutoRange = false;
-
-				Log($"Loaded {_allCandles.Count} candles");
-			});
-
-		}, TaskScheduler.FromCurrentSynchronizationContext());
+				// expected when cancelled
+			}
+			catch (Exception ex)
+			{
+				this.GuiAsync(() => Error(ex.Message));
+			}
+			finally
+			{
+				this.GuiAsync(() =>
+				{
+					Chart.IsAutoRange = false;
+					Log($"Loaded {_allCandles.Count} candles");
+				});
+			}
+		}, token);
 	}
 
 	private void ChartUpdateTimerOnTick(object sender, EventArgs eventArgs)
 	{
-		TimeFrameCandleMessage[] candlesToUpdate;
-
-		lock (_updatedCandles.SyncRoot)
-		{
-			candlesToUpdate = _updatedCandles.OrderBy(p => p.Key).Select(p => p.Value).ToArray();
-			_updatedCandles.Clear();
-		}
+		var candlesToUpdate = _updatedCandles.CopyAndClear().OrderBy(p => p.Key).Select(p => p.Value).ToArray();
 
 		var lastCandle = _allCandles.LastOrDefault();
 		_allCandles.AddRange(candlesToUpdate.Where(c => lastCandle == null || c.OpenTime != lastCandle.OpenTime));
@@ -195,8 +213,7 @@ public partial class MainWindow
 			if (_candle != null)
 			{
 				_candle.State = CandleStates.Finished;
-				lock (_updatedCandles.SyncRoot)
-					_updatedCandles[_candle.OpenTime] = _candle;
+				_updatedCandles[_candle.OpenTime] = _candle;
 			}
 
 			var tf = TimeSpan.FromMinutes(_timeframe);
@@ -222,8 +239,7 @@ public partial class MainWindow
 
 		_candle.TotalVolume += tick.TradeVolume.Value;
 
-		lock (_updatedCandles.SyncRoot)
-			_updatedCandles[_candle.OpenTime] = _candle;
+		_updatedCandles[_candle.OpenTime] = _candle;
 	}
 
 	private void Error(string msg)
@@ -256,7 +272,7 @@ public partial class MainWindow
 
 		Log($"Fill order: {order}");
 
-		order.Balance -= RandomGen.GetInt(1, Math.Min((int)order.Balance, 5));
+		order.Balance -= RandomGen.GetInt(1, ((int)order.Balance).Min(5));
 
 		if (order.Balance == 0)
 		{
@@ -267,26 +283,27 @@ public partial class MainWindow
 		Chart.Draw(Chart.CreateData().Add(_activeOrdersElement, order));
 	}
 
-	private void Load_Click(object sender, RoutedEventArgs e)
+	private async void Load_Click(object sender, RoutedEventArgs e)
 	{
-		if (File.Exists(AppDomain.CurrentDomain.BaseDirectory + $"/SettingsStorage{Paths.DefaultSettingsExt}"))
-		{
-			var settingsStorage = (AppDomain.CurrentDomain.BaseDirectory + $"/SettingsStorage{Paths.DefaultSettingsExt}")
-				.Deserialize<SettingsStorage>();
+		var filePath = AppDomain.CurrentDomain.BaseDirectory + $"/SettingsStorage{Paths.DefaultSettingsExt}";
 
-			Chart.LoadIfNotNull(settingsStorage);
+		if (!_fileSystem.FileExists(filePath))
+			return;
 
-			_area = Chart.Areas.First();
-			_candleElement = Chart.GetElements<IChartCandleElement>().First();
-			_activeOrdersElement = Chart.GetElements<IChartActiveOrdersElement>().First();
-		}
+		var settingsStorage = await filePath.DeserializeAsync<SettingsStorage>(_fileSystem, default);
+
+		await Chart.LoadIfNotNullAsync(settingsStorage, default);
+
+		_area = Chart.Areas.First();
+		_candleElement = Chart.GetElements<IChartCandleElement>().First();
+		_activeOrdersElement = Chart.GetElements<IChartActiveOrdersElement>().First();
 	}
 
-	private void Save_Click(object sender, RoutedEventArgs e)
+	private async void Save_Click(object sender, RoutedEventArgs e)
 	{
 		var settingsStorage = new SettingsStorage();
-		Chart.Save(settingsStorage);
-		settingsStorage.Serialize(AppDomain.CurrentDomain.BaseDirectory + $"/SettingsStorage{Paths.DefaultSettingsExt}");
+		await Chart.SaveAsync(settingsStorage, default);
+		await settingsStorage.SerializeAsync(_fileSystem, AppDomain.CurrentDomain.BaseDirectory + $"/SettingsStorage{Paths.DefaultSettingsExt}", true, default);
 	}
 
 	private void Cancel_Click(object sender, RoutedEventArgs e)
@@ -314,7 +331,7 @@ public partial class MainWindow
 			Side = orderDraft.Side,
 			Security = orderDraft.Security,
 			Portfolio = orderDraft.Portfolio,
-			Price = Math.Round(orderDraft.Price / _priceStep) * _priceStep,
+			Price = (orderDraft.Price / _priceStep).Round() * _priceStep,
 		};
 
 		Log($"RegisterOrder: {order}");

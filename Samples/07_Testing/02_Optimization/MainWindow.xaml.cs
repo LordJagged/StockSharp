@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Collections.Generic;
+using System.Threading;
 
 using Ecng.Xaml;
 using Ecng.Common;
@@ -15,6 +16,7 @@ using Ecng.Compilation.Roslyn;
 using Ecng.ComponentModel;
 using Ecng.Collections;
 using Ecng.Logging;
+using Ecng.IO;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Storages;
@@ -25,12 +27,18 @@ using StockSharp.BusinessEntities;
 using StockSharp.Messages;
 using StockSharp.Localization;
 using StockSharp.Configuration;
+using StockSharp.Xaml;
 
 public partial class MainWindow
 {
 	private DateTime _startEmulationTime;
 
+	private CancellationTokenSource _cts;
 	private BaseOptimizer _optimizer;
+
+	// strategies already shown in the stat panel (keyed by Strategy.Id);
+	// the first progress event adds the strategy, the rest only update progress
+	private readonly HashSet<Guid> _shownStrategies = [];
 
 	public MainWindow()
 	{
@@ -41,13 +49,15 @@ public partial class MainWindow
 		GeneticSettings.SelectedObject = new GeneticSettings();
 	}
 
-	private void StartBtnClick(object sender, RoutedEventArgs e)
+	private void OnLoaded(object sender, RoutedEventArgs e)
 	{
-		if (_optimizer != null)
-		{
-			_optimizer.Resume();
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
+	private async void StartBtnClick(object sender, RoutedEventArgs e)
+	{
+		if (_cts != null)
 			return;
-		}
 
 		OptimizeTypeGrid.IsEnabled = false;
 
@@ -62,6 +72,8 @@ public partial class MainWindow
 		TestingProcess.Value = 0;
 		TestingProcessText.Text = string.Empty;
 
+		_shownStrategies.Clear();
+
 		Stat.Clear();
 		Stat.ClearColumns();
 		Stat.CreateColumns(new History.SmaStrategy());
@@ -70,74 +82,11 @@ public partial class MainWindow
 		var fileLogListener = new FileLogListener("sample.log");
 		logManager.Listeners.Add(fileLogListener);
 
-		(int min, int max, int step) longRange = new(50, 100, 5);
-		(int min, int max, int step) shortRange = new(20, 40, 1);
-		(TimeSpan min, TimeSpan max, TimeSpan step) tfRange = new(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(5));
-
-		// SMA periods
-		var periods = new List<(int longMa, int shortMa, TimeSpan tf)>();
-
-		var isRandomMode = RandomMode.IsChecked == true;
-		var randomCount = isRandomMode ? int.Parse(RandomCount.Text) : 0;
-
-		if (isRandomMode)
-		{
-			// Random mode: generate randomCount random combinations using GetRandomOptimizeValue()
-			// Create temporary strategy to use StrategyParam.GetRandomOptimizeValue()
-			var tempStrategy = new History.SmaStrategy();
-
-			var longParam = (StrategyParam<int>)tempStrategy.Parameters[nameof(tempStrategy.LongSma)];
-			var shortParam = (StrategyParam<int>)tempStrategy.Parameters[nameof(tempStrategy.ShortSma)];
-			var tfParam = (StrategyParam<TimeSpan?>)tempStrategy.Parameters[nameof(tempStrategy.CandleTimeFrame)];
-
-			var longValues = new HashSet<int>();
-			var shortValues = new HashSet<int>();
-			var tfValues = new HashSet<TimeSpan>();
-
-			for (var i = 0; i < randomCount; i++)
-				longValues.Add(longParam.GetRandom());
-
-			for (var i = 0; i < randomCount; i++)
-				shortValues.Add(shortParam.GetRandom());
-
-			for (var i = 0; i < randomCount; i++)
-			{
-				if (tfParam.GetRandom() is TimeSpan tf)
-					tfValues.Add(tf);
-			}
-
-			// Create all combinations from random samples
-			foreach (var l in longValues)
-			{
-				foreach (var s in shortValues)
-				{
-					foreach (var t in tfValues)
-					{
-						periods.Add((l, s, t));
-					}
-				}
-			}
-		}
-		else
-		{
-			// Step-based mode: generate with step
-			for (var l = longRange.max; l >= longRange.min; l -= longRange.step)
-			{
-				for (var s = shortRange.max; s >= shortRange.min; s -= shortRange.step)
-				{
-					for (var t = tfRange.max; t >= tfRange.min; t -= tfRange.step)
-					{
-						periods.Add((l, s, t));
-					}
-				}
-			}
-		}
-
 		// storage to historical data
 		var storageRegistry = new StorageRegistry
 		{
 			// set historical path
-			DefaultDrive = new LocalMarketDataDrive(folder)
+			DefaultDrive = new LocalMarketDataDrive(Paths.FileSystem, folder)
 		};
 
 		// create test security
@@ -156,12 +105,15 @@ public partial class MainWindow
 		var secProvider = new CollectionSecurityProvider([security]);
 		var pfProvider = new CollectionPortfolioProvider([portfolio]);
 
-		if (BruteForce.IsChecked == true)
-			_optimizer = new BruteForceOptimizer(secProvider, pfProvider, storageRegistry);
-		else
-			_optimizer = new GeneticOptimizer(secProvider, pfProvider, storageRegistry);
+		BaseOptimizer optimizer;
 
-		var settings = _optimizer.EmulationSettings;
+		if (BruteForce.IsChecked == true)
+			optimizer = new BruteForceOptimizer(secProvider, pfProvider, storageRegistry);
+		else
+			optimizer = new GeneticOptimizer(secProvider, pfProvider, storageRegistry, Paths.FileSystem);
+
+		_optimizer = optimizer;
+		var settings = optimizer.EmulationSettings;
 
 		// set max possible iteration to 100
 		settings.MaxIterations = 100;
@@ -174,132 +126,127 @@ public partial class MainWindow
 
 		// count of parallel testing strategies
 		// if not set, then CPU count * 2
-		//_optimizer.EmulationSettings.BatchSize = 1;
+		//optimizer.EmulationSettings.BatchSize = 1;
 
 		// settings caching mode non security optimized param
-		_optimizer.AdapterCache = new();
-
-		var ids = new SynchronizedSet<Guid>();
+		optimizer.AdapterCache = new();
 
 		// handle single iteration progress
-		_optimizer.SingleProgressChanged += (s, a, p) =>
-		{
-			if (ids.TryAdd(s.Id))
-				this.GuiAsync(() => Stat.AddStrategy(s));
-			else
-				this.GuiAsync(() => Stat.UpdateProgress(s, p));
-		};
-
-		// handle historical time for update ProgressBar
-		_optimizer.TotalProgressChanged += (progress, duration, remaining) => this.GuiAsync(() =>
-		{
-			TestingProcess.Value = progress;
-
-			var remainingSeconds = remaining == TimeSpan.MaxValue ? "unk" : ((int)remaining.TotalSeconds).To<string>();
-			TestingProcessText.Text = $"{progress}% | {(int)duration.TotalSeconds} sec left | {remainingSeconds} sec rem";
-		});
-
-		_optimizer.StateChanged += (oldState, newState) =>
+		optimizer.SingleProgressChanged += (s, a, p) =>
 		{
 			this.GuiAsync(() =>
 			{
-				switch (newState)
-				{
-					case ChannelStates.Stopping:
-					case ChannelStates.Starting:
-					case ChannelStates.Suspending:
-						SetIsEnabled(false, false, false, false);
-						break;
-					case ChannelStates.Stopped:
-						SetIsEnabled(true, false, false, true);
-
-						if (!_optimizer.IsCancelled)
-						{
-							TestingProcess.Value = TestingProcess.Maximum;
-							MessageBox.Show(this, LocalizedStrings.CompletedIn.Put(DateTime.UtcNow - _startEmulationTime));
-						}
-						else
-							MessageBox.Show(this, LocalizedStrings.Cancelled);
-
-						_optimizer = null;
-
-						break;
-					case ChannelStates.Started:
-						SetIsEnabled(false, true, true, false);
-						break;
-					case ChannelStates.Suspended:
-						SetIsEnabled(true, false, true, false);
-						break;
-					default:
-						throw new ArgumentOutOfRangeException(newState.ToString());
-				}
+				// add the strategy on its first progress event: AddStrategy registers
+				// it in the panel and subscribes to PnL (so the equity chart gets filled
+				// while the backtest runs); only then does UpdateProgress have a target.
+				if (_shownStrategies.Add(s.Id))
+					Stat.AddStrategy(s);
+				else
+					Stat.UpdateProgress(s, p);
 			});
 		};
 
+		PauseBtn.Content = LocalizedStrings.Pause;
+		SetIsEnabled(false, true, true, false);
+
 		_startEmulationTime = DateTime.UtcNow;
+		_cts = new CancellationTokenSource();
 
-		if (_optimizer is BruteForceOptimizer btOptimizer)
+		// Create base strategy with optimization ranges configured
+		var strategy = new History.SmaStrategy
 		{
-			var strategies = periods
-				.Select(period =>
+			Volume = 1,
+			Security = security,
+			Portfolio = portfolio,
+
+			// by default interval is 1 min,
+			// it is excessively for time range with several months
+			UnrealizedPnLInterval = ((stopTime - startTime).Ticks / 1000).To<TimeSpan>(),
+		};
+
+		// Configure optimization ranges on parameters
+		var longParam = (StrategyParam<int>)strategy.Parameters[nameof(strategy.LongSma)];
+		var shortParam = (StrategyParam<int>)strategy.Parameters[nameof(strategy.ShortSma)];
+		var tfParam = (StrategyParam<TimeSpan?>)strategy.Parameters[nameof(strategy.CandleTimeFrame)];
+
+		longParam.SetOptimize(50, 100, 5);
+		shortParam.SetOptimize(20, 40, 1);
+		tfParam.SetOptimize(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(5));
+
+		var optimizeParams = new IStrategyParam[] { longParam, shortParam, tfParam };
+
+		var cancelled = false;
+		var count = 0;
+
+		try
+		{
+			if (optimizer is BruteForceOptimizer btOptimizer)
+			{
+				var isRandomMode = RandomMode.IsChecked == true;
+				var randomCount = isRandomMode ? RandomCount.Text.To<int>() : 0;
+
+				IAsyncEnumerable<(Strategy strategy, IStrategyParam[] parameters)> strategies;
+
+				if (isRandomMode)
+					strategies = strategy.ToBruteForceRandomAsync(optimizeParams, randomCount, out _, out _);
+				else
+					strategies = strategy.ToBruteForceAsync(optimizeParams, out _, out _);
+
+				await foreach (var (s, _) in btOptimizer.RunAsync(startTime, stopTime, strategies, _cts.Token))
 				{
-					// create strategy based SMA
-					var strategy = new History.SmaStrategy
-					{
-						ShortSma = period.shortMa,
-						LongSma = period.longMa,
+					count++;
+					this.GuiAsync(() => UpdateProgressText(count));
+				}
+			}
+			else
+			{
+				var go = (GeneticOptimizer)optimizer;
+				await go.Settings.ApplyAsync((GeneticSettings)GeneticSettings.SelectedObject);
 
-						Volume = 1,
-						Security = security,
-						Portfolio = portfolio,
-						//Connector = connector,
+				var geneticParams = strategy.ToGeneticParameters([
+					(tfParam, new[] { TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15) }),
+					(longParam, null),
+					(shortParam, null),
+				]);
 
-						// by default interval is 1 min,
-						// it is excessively for time range with several months
-						UnrealizedPnLInterval = ((stopTime - startTime).Ticks / 1000).To<TimeSpan>(),
+				await foreach (var (s, _) in go.RunAsync(startTime, stopTime, strategy, geneticParams, cancellationToken: _cts.Token))
+				{
+					count++;
+					this.GuiAsync(() => UpdateProgressText(count));
+				}
+			}
+		}
+		catch (OperationCanceledException)
+		{
+			cancelled = true;
+		}
+		finally
+		{
+			_cts.Dispose();
+			_cts = null;
+			_optimizer = null;
+			optimizer.Dispose();
+		}
 
-						Name = $"L={period.longMa} S={period.shortMa}",
+		SetIsEnabled(true, false, false, true);
 
-						CandleTimeFrame = period.tf,
-					};
-
-					return ((Strategy)strategy, new IStrategyParam[]
-					{
-						strategy.Parameters[nameof(strategy.ShortSma)],
-						strategy.Parameters[nameof(strategy.LongSma)],
-						strategy.Parameters[nameof(strategy.CandleTimeFrame)],
-					});
-				});
-
-			// start emulation
-			btOptimizer.Start(startTime, stopTime, strategies, periods.Count);
+		if (!cancelled)
+		{
+			TestingProcess.Value = TestingProcess.Maximum;
+			MessageBox.Show(this, LocalizedStrings.CompletedIn.Put(DateTime.UtcNow - _startEmulationTime));
 		}
 		else
-		{
-			var strategy = new History.SmaStrategy
-			{
-				Volume = 1,
-				Security = security,
-				Portfolio = portfolio,
-				//Connector = connector,
+			MessageBox.Show(this, LocalizedStrings.Cancelled);
+	}
 
-				// by default interval is 1 min,
-				// it is excessively for time range with several months
-				UnrealizedPnLInterval = ((stopTime - startTime).Ticks / 1000).To<TimeSpan>(),
-			};
+	private void UpdateProgressText(int count)
+	{
+		TestingProcess.Value = count;
 
-			var go = (GeneticOptimizer)_optimizer;
-			go.Settings.Apply((GeneticSettings)GeneticSettings.SelectedObject);
-			go.Start(startTime, stopTime, strategy,
-			[
-				(strategy.Parameters[nameof(strategy.ShortSma)], shortRange.min, shortRange.max, shortRange.step, null),
-				(strategy.Parameters[nameof(strategy.LongSma)], longRange.min, longRange.max, longRange.step, null),
-
-				// Specifing time frame range as exact 2 values (Min and Max).
-				// In that case generic will select from them only instead of random from range.
-				(strategy.Parameters[nameof(strategy.CandleTimeFrame)], null, null, tfRange.step, new[] { tfRange.min, tfRange.max }),
-			]);
-		}
+		// Pausing now halts the in-flight backtests immediately (the optimizer suspends their replay),
+		// so reflect the suspended state in the text - otherwise a paused run just looks frozen.
+		var suffix = _optimizer?.IsPaused == true ? $" ({LocalizedStrings.Suspended})" : string.Empty;
+		TestingProcessText.Text = $"{count} iterations | {(int)(DateTime.UtcNow - _startEmulationTime).TotalSeconds} sec{suffix}";
 	}
 
 	private void SetIsEnabled(bool canStart, bool canSuspend, bool canStop, bool canType)
@@ -315,11 +262,24 @@ public partial class MainWindow
 
 	private void StopBtnClick(object sender, RoutedEventArgs e)
 	{
-		_optimizer.Stop();
+		_cts?.Cancel();
 	}
 
-	private void PauseBtnClick(object sender, RoutedEventArgs e)
+	private async void PauseBtnClick(object sender, RoutedEventArgs e)
 	{
-		_optimizer.Suspend();
+		var optimizer = _optimizer;
+		if (optimizer is null)
+			return;
+
+		if (optimizer.IsPaused)
+			await optimizer.Resume();
+		else
+			await optimizer.Pause();
+
+		// The button is a toggle. Without updating its caption it always reads "Pause", so pressing
+		// it repeatedly silently flips pause/resume and looks like nothing happens. Show what the
+		// next click will do (Pause <-> Continue) and refresh the suspended marker in the text.
+		PauseBtn.Content = optimizer.IsPaused ? LocalizedStrings.Continue : LocalizedStrings.Pause;
+		UpdateProgressText((int)TestingProcess.Value);
 	}
 }

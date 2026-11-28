@@ -2,13 +2,13 @@ namespace StockSharp.Algo;
 
 using Ecng.Compilation;
 using Ecng.Configuration;
-using Ecng.Interop;
+using Ecng.Excel;
 
 using StockSharp.Algo.Candles.Compression;
 using StockSharp.Algo.Candles.Patterns;
 using StockSharp.Algo.Commissions;
 using StockSharp.Algo.Risk;
-using StockSharp.Algo.Strategies.Reporting;
+using StockSharp.Reporting;
 
 /// <summary>
 /// Services registry.
@@ -39,9 +39,9 @@ public static class ServicesRegistry
 	public static ISecurityStorage SecurityStorage => ConfigManager.GetService<ISecurityStorage>();
 
 	/// <summary>
-	/// Security identifier mappings storage.
+	/// Security identifier mappings storage provider.
 	/// </summary>
-	public static ISecurityMappingStorage MappingStorage => ConfigManager.GetService<ISecurityMappingStorage>();
+	public static ISecurityMappingStorageProvider MappingProvider => ConfigManager.GetService<ISecurityMappingStorageProvider>();
 
 	/// <summary>
 	/// Position storage.
@@ -129,14 +129,14 @@ public static class ServicesRegistry
 	public static IEntityRegistry TryEntityRegistry => ConfigManager.TryGetService<IEntityRegistry>();
 
 	/// <summary>
-	/// Security native identifier storage.
+	/// Security native identifier storage provider.
 	/// </summary>
-	public static INativeIdStorage TryNativeIdStorage => ConfigManager.TryGetService<INativeIdStorage>();
+	public static INativeIdStorageProvider TryNativeIdStorage => ConfigManager.TryGetService<INativeIdStorageProvider>();
 
 	/// <summary>
-	/// Security native identifier storage.
+	/// Security native identifier storage provider.
 	/// </summary>
-	public static INativeIdStorage NativeIdStorage => ConfigManager.GetService<INativeIdStorage>();
+	public static INativeIdStorageProvider NativeIdStorage => ConfigManager.GetService<INativeIdStorageProvider>();
 
 	/// <summary>
 	/// Extended info storage.
@@ -211,7 +211,7 @@ public static class ServicesRegistry
 	/// <summary>
 	/// Snapshot storage registry.
 	/// </summary>
-	public static SnapshotRegistry SnapshotRegistry => ConfigManager.GetService<SnapshotRegistry>();
+	public static ISnapshotRegistry SnapshotRegistry => ConfigManager.GetService<ISnapshotRegistry>();
 
 	/// <summary>
 	/// The risks control manager.
@@ -282,4 +282,14 @@ public static class ServicesRegistry
 	/// <see cref="ICustomTypeDescriptorProvider"/>
 	/// </summary>
 	public static ICustomTypeDescriptorProvider CustomTypeDescriptorProvider => ConfigManager.GetService<ICustomTypeDescriptorProvider>();
+
+	/// <summary>
+	/// <see cref="ChannelExecutor"/>
+	/// </summary>
+	public static ChannelExecutor TryChannelExecutor => ConfigManager.TryGetService<ChannelExecutor>();
+
+	/// <summary>
+	/// <see cref="ICustomTypeDescriptorProvider"/>
+	/// </summary>
+	public static ChannelExecutor ChannelExecutor => ConfigManager.GetService<ChannelExecutor>();
 }

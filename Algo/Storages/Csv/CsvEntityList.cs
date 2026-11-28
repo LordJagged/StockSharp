@@ -1,25 +1,43 @@
 namespace StockSharp.Algo.Storages.Csv;
 
+using Ecng.IO;
+using Ecng.IO.Compression;
+
 /// <summary>
 /// The interface for presentation in the form of list of trade objects, received from the external storage.
 /// </summary>
-public interface ICsvEntityList
+public interface ICsvEntityList : IAsyncDisposable
 {
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	DelayAction DelayAction { get; set; }
-
 	/// <summary>
 	/// Initialize the storage.
 	/// </summary>
 	/// <param name="errors">Possible errors.</param>
-	void Init(IList<Exception> errors);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask InitAsync(IList<Exception> errors, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// CSV file name.
 	/// </summary>
 	string FileName { get; }
+
+	/// <summary>
+	/// Create archived copy.
+	/// </summary>
+	bool CreateArchivedCopy { get; set; }
+
+	/// <summary>
+	/// Get archived copy body.
+	/// </summary>
+	/// <returns>File body.</returns>
+	[Obsolete("Use GetCopyAsync instead.")]
+	byte[] GetCopy();
+
+	/// <summary>
+	/// Get archived copy body.
+	/// </summary>
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>File body.</returns>
+	ValueTask<byte[]> GetCopyAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -32,10 +50,20 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 {
 	private readonly CachedSynchronizedDictionary<TKey, TEntity> _items = [];
 
+	private readonly Lock _copySync = new();
+	private byte[] _copy;
+
+	private readonly ChannelExecutor _executor;
+    private readonly IChannelExecutorGroup _group;
+    private CsvFileWriter _writer;
+	private volatile bool _disposed;
+
 	/// <summary>
 	/// The CSV storage of trading objects.
 	/// </summary>
 	protected CsvEntityRegistry Registry { get; }
+
+	private IFileSystem FileSystem => Registry.FileSystem;
 
 	/// <inheritdoc />
 	public TEntity[] Cache => _items.CachedValues;
@@ -45,56 +73,144 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 	/// </summary>
 	/// <param name="registry">The CSV storage of trading objects.</param>
 	/// <param name="fileName">CSV file name.</param>
-	protected CsvEntityList(CsvEntityRegistry registry, string fileName)
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	protected CsvEntityList(CsvEntityRegistry registry, string fileName, ChannelExecutor executor)
 	{
-		if (fileName == null)
+		if (fileName.IsEmpty())
 			throw new ArgumentNullException(nameof(fileName));
 
 		Registry = registry ?? throw new ArgumentNullException(nameof(registry));
+		_executor = executor ?? throw new ArgumentNullException(nameof(executor));
+		_group = _executor.CreateGroup(t =>
+		{
+			EnsureStream();
+			ResetCopy();
+			return default;
+		}, t => _writer.CommitAsync(t));
 
 		FileName = Path.Combine(Registry.Path, fileName);
+	}
+
+	/// <summary>
+	/// Disposes the resources.
+	/// </summary>
+	public async ValueTask DisposeAsync()
+	{
+		if (_disposed)
+			return;
+
+		_disposed = true;
+
+		await _executor.AddAndWaitAsync(_ =>
+		{
+			ResetStream();
+			return default;
+		});
+
+		GC.SuppressFinalize(this);
+	}
+
+	private void ThrowIfDisposed()
+	{
+		if (_disposed)
+			throw new ObjectDisposedException(GetType().Name);
+	}
+
+	private void EnsureStream()
+	{
+		if (_writer != null)
+			return;
+
+		var dir = Path.GetDirectoryName(FileName);
+		FileSystem.CreateDirectory(dir);
+
+		var stream = new TransactionFileStream(FileSystem, FileName, FileMode.Append);
+		_writer = stream.CreateCsvWriter(AppendEncoding(), false);
+	}
+
+	/// <summary>
+	/// The encoding an append is written in.
+	/// </summary>
+	/// <returns>The registry's encoding, without its preamble when the file already carries one.</returns>
+	/// <remarks>
+	/// A writer emits the preamble unless the stream it is given says it is past its start, and
+	/// <see cref="TransactionFileStream"/> cannot seek, so it never does. A second preamble lands in the
+	/// middle of the file, where it becomes part of the first value of the row it opens - and that row,
+	/// and every entity it refers to, no longer reads back.
+	/// </remarks>
+	private Encoding AppendEncoding()
+	{
+		var encoding = Registry.Encoding;
+
+		return FileSystem.FileExists(FileName) ? WithoutPreamble(encoding) : encoding;
+	}
+
+	private static Encoding WithoutPreamble(Encoding encoding)
+		=> encoding switch
+		{
+			UTF8Encoding when !encoding.Preamble.IsEmpty => new UTF8Encoding(false),
+			UnicodeEncoding when !encoding.Preamble.IsEmpty => new UnicodeEncoding(encoding.CodePage == 1201, false),
+			UTF32Encoding when !encoding.Preamble.IsEmpty => new UTF32Encoding(encoding.CodePage == 12001, false),
+			_ => encoding,
+		};
+
+	private void ResetStream()
+	{
+		_writer?.Dispose();
+		_writer = null;
 	}
 
 	/// <inheritdoc />
 	public string FileName { get; }
 
-	#region IStorageEntityList<T>
+	/// <inheritdoc />
+	public bool CreateArchivedCopy { get; set; }
 
-	private DelayAction.IGroup<CsvFileWriter> _delayActionGroup;
-	private DelayAction _delayAction;
+	/// <inheritdoc />
+	[Obsolete("Use GetCopyAsync instead.")]
+	public byte[] GetCopy()
+		=> AsyncHelper.Run(() => GetCopyAsync());
 
-	/// <inheritdoc cref="ICsvEntityList" />
-	public DelayAction DelayAction
+	/// <inheritdoc />
+	public async ValueTask<byte[]> GetCopyAsync(CancellationToken cancellationToken = default)
 	{
-		get => _delayAction;
-		set
+		if (!CreateArchivedCopy)
+			throw new NotSupportedException();
+
+		byte[] body;
+
+		using (_copySync.EnterScope())
+			body = _copy;
+
+		if (body is null)
 		{
-			if (_delayAction == value)
-				return;
+			body = FileSystem.FileExists(FileName)
+				? await FileSystem.ReadAllBytesAsync(FileName, cancellationToken).NoWait()
+				: [];
 
-			if (_delayAction != null)
-			{
-				_delayAction.DeleteGroup(_delayActionGroup);
-				_delayActionGroup = null;
-			}
+			body = await body.GZipAsync(cancellationToken).NoWait();
 
-			_delayAction = value;
-
-			if (_delayAction != null)
-			{
-				_delayActionGroup = _delayAction.CreateGroup(() =>
-				{
-					var stream = new TransactionFileStream(FileName, FileMode.OpenOrCreate);
-					stream.Seek(0, SeekOrigin.End);
-					return stream.CreateCsvWriter(Registry.Encoding);
-				});
-			}
+			using (_copySync.EnterScope())
+				_copy ??= body;
 		}
+
+		return body;
 	}
+
+	private void ResetCopy()
+	{
+		if (!CreateArchivedCopy)
+			return;
+
+		using (_copySync.EnterScope())
+			_copy = null;
+	}
+
+	#region IStorageEntityList<T>
 
 	TEntity IStorageEntityList<TEntity>.ReadById(object id)
 	{
-		lock (SyncRoot)
+		using (EnterScope())
 			return _items.TryGetValue(NormalizedKey(id));
 	}
 
@@ -136,7 +252,7 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 	/// <param name="forced">Forced update.</param>
 	public virtual void Save(TEntity entity, bool forced)
 	{
-		lock (SyncRoot)
+		using (EnterScope())
 		{
 			var item = _items.TryGetValue(GetNormalizedKey(entity));
 
@@ -179,58 +295,50 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 	/// </summary>
 	/// <param name="writer">CSV writer.</param>
 	/// <param name="data">Trade object.</param>
-	protected abstract void Write(CsvFileWriter writer, TEntity data);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected abstract ValueTask WriteAsync(CsvFileWriter writer, TEntity data, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Read data from CSV.
 	/// </summary>
 	/// <param name="reader">CSV reader.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Trade object.</returns>
-	protected abstract TEntity Read(FastCsvReader reader);
+	protected abstract ValueTask<TEntity> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken);
 
-	/// <summary>
-	///
-	/// </summary>
-	/// <param name="item"></param>
-	/// <returns></returns>
+	/// <inheritdoc />
 	public override bool Contains(TEntity item)
 	{
-		lock (SyncRoot)
+		using (EnterScope())
 			return _items.ContainsKey(GetNormalizedKey(item));
 	}
 
-	/// <summary>
-	///
-	/// </summary>
-	/// <param name="item">Trade object.</param>
-	/// <returns></returns>
+	/// <inheritdoc />
 	protected override bool OnAdding(TEntity item)
 	{
-		lock (SyncRoot)
+		ThrowIfDisposed();
+
+		using (EnterScope())
 		{
 			if (!_items.TryAdd2(GetNormalizedKey(item), item))
 				return false;
 
 			AddCache(item);
 
-			_delayActionGroup.Add((writer, data) =>
-			{
-				Write(writer, data);
-			}, item);
+			_group.Add(t => WriteAsync(_writer, item, t));
 		}
 
 		return base.OnAdding(item);
 	}
 
-	/// <summary>
-	///
-	/// </summary>
-	/// <param name="item">Trade object.</param>
+	/// <inheritdoc />
 	protected override void OnRemoved(TEntity item)
 	{
+		ThrowIfDisposed();
+
 		base.OnRemoved(item);
 
-		lock (SyncRoot)
+		using (EnterScope())
 		{
 			_items.Remove(GetNormalizedKey(item));
 			RemoveCache(item);
@@ -239,13 +347,12 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 		}
 	}
 
-	/// <summary>
-	///
-	/// </summary>
-	/// <param name="items"></param>
+	/// <inheritdoc />
 	protected void OnRemovedRange(IEnumerable<TEntity> items)
 	{
-		lock (SyncRoot)
+		ThrowIfDisposed();
+
+		using (EnterScope())
 		{
 			foreach (var item in items)
 			{
@@ -257,21 +364,25 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 		}
 	}
 
-	/// <summary>
-	///
-	/// </summary>
+	/// <inheritdoc />
 	protected override void OnCleared()
 	{
+		ThrowIfDisposed();
+
 		base.OnCleared();
 
-		lock (SyncRoot)
+		using (EnterScope())
 		{
 			_items.Clear();
 			ClearCache();
 
-			_delayActionGroup.Add(writer =>
+			_executor.Add(_ =>
 			{
-				writer.Truncate();
+				ResetStream();
+				ResetCopy();
+
+				FileSystem.DeleteFile(FileName);
+				return default;
 			});
 		}
 	}
@@ -282,52 +393,52 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 	/// <param name="values">Trading objects.</param>
 	private void WriteMany(TEntity[] values)
 	{
-		_delayActionGroup.Add((writer, state) =>
+		ThrowIfDisposed();
+
+		var valuesCopy = values;
+		_executor.Add(async t =>
 		{
-			writer.Truncate();
+			ResetStream();
 
-			foreach (var item in state)
-				Write(writer, item);
-		}, values, compareStates: (v1, v2) =>
-		{
-			if (v1 == null)
-				return v2 == null;
+			var dir = Path.GetDirectoryName(FileName);
+			FileSystem.CreateDirectory(dir);
 
-			if (v2 == null)
-				return false;
+			var stream = new TransactionFileStream(FileSystem, FileName, FileMode.Create);
+			_writer = stream.CreateCsvWriter(Registry.Encoding, false);
 
-			if (v1.Length != v2.Length)
-				return false;
+			ResetCopy();
 
-			return v1.SequenceEqual(v2);
+			foreach (var item in valuesCopy)
+				await WriteAsync(_writer, item, t);
+
+			await _writer.CommitAsync(t);
 		});
 	}
 
-	void ICsvEntityList.Init(IList<Exception> errors)
+	async ValueTask ICsvEntityList.InitAsync(IList<Exception> errors, CancellationToken cancellationToken)
 	{
 		if (errors == null)
 			throw new ArgumentNullException(nameof(errors));
 
-		if (!File.Exists(FileName))
+		if (!FileSystem.FileExists(FileName))
 			return;
 
-		Do.Invariant(() =>
+		var hasDuplicates = false;
+
+		await Do.InvariantAsync(async () =>
 		{
-			using var stream = new FileStream(FileName, FileMode.OpenOrCreate, FileAccess.ReadWrite);
+			using var reader = FileSystem.OpenRead(FileName).CreateCsvReader(Registry.Encoding, leaveOpen: false);
 
-			var reader = stream.CreateCsvReader(Registry.Encoding);
-
-			var hasDuplicates = false;
 			var currErrors = 0;
 
-			while (reader.NextLine())
+			while (await reader.NextLineAsync(cancellationToken))
 			{
 				try
 				{
-					var item = Read(reader);
+					var item = await ReadAsync(reader, cancellationToken);
 					var key = GetNormalizedKey(item);
 
-					lock (SyncRoot)
+					using (EnterScope())
 					{
 						if (_items.TryAdd2(key, item))
 						{
@@ -351,27 +462,27 @@ public abstract class CsvEntityList<TKey, TEntity> : SynchronizedList<TEntity>, 
 						break;
 				}
 			}
+		});
 
-			if (!hasDuplicates)
-				return;
-
+		if (hasDuplicates)
+		{
 			try
 			{
-				lock (SyncRoot)
-				{
-					stream.SetLength(0);
+				var arr = this.SyncGet(c => c.ToArray());
 
-					using var writer = stream.CreateCsvWriter(Registry.Encoding);
+				using var stream = new TransactionFileStream(FileSystem, FileName, FileMode.Create);
+				using var writer = stream.CreateCsvWriter(Registry.Encoding);
 
-					foreach (var item in InnerCollection)
-						Write(writer, item);
-				}
+				foreach (var item in arr)
+					await WriteAsync(writer, item, cancellationToken);
+
+				await writer.CommitAsync(cancellationToken);
 			}
 			catch (Exception ex)
 			{
 				errors.Add(ex);
 			}
-		});
+		}
 
 		InnerCollection.ForEach(OnAdded);
 	}

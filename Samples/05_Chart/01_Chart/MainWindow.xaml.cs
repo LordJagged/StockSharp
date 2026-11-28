@@ -12,6 +12,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using DrawingColor = System.Drawing.Color;
 
+using Ecng.IO;
 using Ecng.Collections;
 using Ecng.Common;
 using Ecng.Configuration;
@@ -20,14 +21,13 @@ using Ecng.Compilation;
 using Ecng.Compilation.Roslyn;
 using Ecng.Serialization;
 using Ecng.Logging;
-using Ecng.Linq;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Candles.Compression;
 using StockSharp.Algo.Candles.Patterns;
 using StockSharp.Algo.Indicators;
 using StockSharp.Algo.Storages;
-using StockSharp.Algo.Testing;
+using StockSharp.Algo.Testing.Generation;
 using StockSharp.BusinessEntities;
 using StockSharp.Localization;
 using StockSharp.Messages;
@@ -40,14 +40,14 @@ public partial class MainWindow : ICandleBuilderSubscription
 {
 	private IChartArea _areaComb;
 	private IChartCandleElement _candleElement;
-	private readonly SynchronizedList<CandleMessage> _updatedCandles = new();
-	private readonly CachedSynchronizedOrderedDictionary<DateTime, CandleMessage> _allCandles = new();
+	private readonly SynchronizedList<CandleMessage> _updatedCandles = [];
+	private readonly CachedSynchronizedOrderedDictionary<DateTime, CandleMessage> _allCandles = [];
 	private Security _security;
 	private RandomWalkTradeGenerator _tradeGenerator;
-	private readonly CachedSynchronizedDictionary<IChartIndicatorElement, IIndicator> _indicators = new();
+	private readonly CachedSynchronizedDictionary<IChartIndicatorElement, IIndicator> _indicators = [];
 	private ICandleBuilder _candleBuilder;
 	private MarketDataMessage _mdMsg;
-	private readonly ICandleBuilderValueTransform _candleTransform = new TickCandleBuilderValueTransform();
+	private readonly TickCandleBuilderValueTransform _candleTransform = new();
 	private readonly CandleBuilderProvider _builderProvider = new(new InMemoryExchangeInfoProvider());
 	private bool _historyLoaded;
 	private bool _isRealTime;
@@ -55,6 +55,7 @@ public partial class MainWindow : ICandleBuilderSubscription
 	private readonly DispatcherTimer _dataTimer;
 	private readonly CollectionSecurityProvider _securityProvider = new();
 	private readonly TestMarketSubscriptionProvider _testProvider = new();
+	private readonly IFileSystem _fs = Paths.FileSystem;
 
 	private static readonly TimeSpan _realtimeInterval = TimeSpan.FromMilliseconds(50);
 	private static readonly TimeSpan _drawInterval = TimeSpan.FromMilliseconds(100);
@@ -85,7 +86,7 @@ public partial class MainWindow : ICandleBuilderSubscription
 		try
 		{
 			ConfigManager.RegisterService<ICandlePatternProvider>(new InMemoryCandlePatternProvider());
-			LoggingHelper.DoWithLog(ServicesRegistry.CandlePatternProvider.Init);
+			_ = LoggingHelper.DoWithLogAsync(ServicesRegistry.CandlePatternProvider.InitAsync);
 		}
 		catch
 		{
@@ -108,8 +109,6 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 		ConfigManager.RegisterService<ISubscriptionProvider>(_testProvider);
 		ConfigManager.RegisterService<ISecurityProvider>(_securityProvider);
-
-		ThemeExtensions.ApplyDefaultTheme();
 	}
 
 	private void Theme_OnClick(object sender, RoutedEventArgs e)
@@ -119,8 +118,8 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 	private async void HistoryPath_OnFolderChanged(string path)
 	{
-		using var drive = new LocalMarketDataDrive(path);
-		var secs = await drive.GetAvailableSecuritiesAsync(default).ToArrayAsync2(default);
+		using var drive = new LocalMarketDataDrive(_fs, path);
+		var secs = await drive.GetAvailableSecuritiesAsync().ToArrayAsync(default);
 
 		Securities.ItemsSource = secs;
 
@@ -133,6 +132,8 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 	private void OnLoaded(object sender, RoutedEventArgs routedEventArgs)
 	{
+		ThemeExtensions.ApplyDefaultTheme();
+
 		Chart.FillIndicators();
 		Chart.SubscribeCandleElement += Chart_OnSubscribeCandleElement;
 		Chart.SubscribeIndicatorElement += Chart_OnSubscribeIndicatorElement;
@@ -170,13 +171,15 @@ public partial class MainWindow : ICandleBuilderSubscription
 		_allCandles.Clear();
 		_updatedCandles.Clear();
 
-		Chart.Reset(new[] {el});
+		Chart.Reset([el]);
 
 		LoadData((SecurityId)Securities.SelectedItem, subscription.DataType);
 	}
 
-	private void Chart_OnSubscribeIndicatorElement(IChartIndicatorElement element, Subscription subscription, IIndicator indicator)
+	private async void Chart_OnSubscribeIndicatorElement(IChartIndicatorElement element, Subscription subscription, IIndicator indicator)
 	{
+		await indicator.PrepareAsync(default);
+
 		ExecuteOnUi(() =>
 		{
 			var oldReset = Chart.DisableIndicatorReset;
@@ -195,7 +198,7 @@ public partial class MainWindow : ICandleBuilderSubscription
 			foreach (var candle in _allCandles.CachedValues)
 				chartData.Group(candle.OpenTime).Add(element, indicator.Process(candle));
 
-			Chart.Reset(new[] { element });
+			Chart.Reset([element]);
 			Chart.Draw(chartData);
 
 			_indicators[element] = indicator;
@@ -289,17 +292,15 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 		var token = _drawCts.Token;
 
-		Task.Factory.StartNew(() =>
+		Task.Factory.StartNew(async () =>
 		{
 			var date = DateTime.MinValue;
+			var drive = new LocalMarketDataDrive(_fs, path);
 
 			if (isBuild)
 			{
-				foreach (var tick in storage.GetTickMessageStorage(secId, new LocalMarketDataDrive(path), format).Load())
+				await foreach (var tick in storage.GetTickMessageStorage(secId, drive, format).LoadAsync(null, null).WithEnforcedCancellation(token))
 				{
-					if(token.IsCancellationRequested)
-						break;
-
 					_tradeGenerator.Process(tick);
 
 					if (_candleTransform.Process(tick))
@@ -330,11 +331,8 @@ public partial class MainWindow : ICandleBuilderSubscription
 			}
 			else
 			{
-				foreach (var candleMsg in storage.GetCandleMessageStorage(secId, dt, new LocalMarketDataDrive(path), format).Load())
+				await foreach (var candleMsg in storage.GetCandleMessageStorage(secId, dt, drive, format).LoadAsync(null, null).WithEnforcedCancellation(token))
 				{
-					if(token.IsCancellationRequested)
-						break;
-
 					if (candleMsg.State != CandleStates.Finished)
 						candleMsg.State = CandleStates.Finished;
 
@@ -465,8 +463,7 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 		foreach (var candle in candlesToUpdate)
 		{
-			if (chartData == null)
-				chartData = Chart.CreateData();
+			chartData ??= Chart.CreateData();
 
 			if (_lastCandleDrawTime != candle.OpenTime)
 			{
@@ -709,7 +706,7 @@ public partial class MainWindow : ICandleBuilderSubscription
 
 	private class TestMarketSubscriptionProvider : ISubscriptionProvider
 	{
-		private readonly HashSet<Subscription> _l1Subscriptions = new();
+		private readonly HashSet<Subscription> _l1Subscriptions = [];
 
 		public void UpdateData(Security sec, decimal price)
 		{

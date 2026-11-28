@@ -6,6 +6,9 @@ using System.IO;
 using Ecng.Serialization;
 using Ecng.Configuration;
 using Ecng.Collections;
+using Ecng.IO;
+
+using Ecng.Common;
 
 using StockSharp.Algo;
 using StockSharp.BusinessEntities;
@@ -17,6 +20,7 @@ public partial class MainWindow
 {
 	private readonly Connector _connector = new();
 	private const string _connectorFile = "ConnectorFile.json";
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	public MainWindow()
 	{
@@ -24,18 +28,21 @@ public partial class MainWindow
 
 		// registering all connectors
 		ConfigManager.RegisterService<IMessageAdapterProvider>(new InMemoryMessageAdapterProvider(_connector.Adapter.InnerAdapters));
-
-		if (File.Exists(_connectorFile))
-		{
-			_connector.Load(_connectorFile.Deserialize<SettingsStorage>());
-		}
 	}
 
-	private void Setting_Click(object sender, RoutedEventArgs e)
+	private async void OnLoaded(object sender, RoutedEventArgs e)
 	{
-		if (_connector.Configure(this))
+		ThemeExtensions.ApplyDefaultTheme();
+
+		if (_fileSystem.FileExists(_connectorFile))
+			await _connector.LoadAsync(await _connectorFile.DeserializeAsync<SettingsStorage>(_fileSystem, default), default);
+	}
+
+	private async void Setting_Click(object sender, RoutedEventArgs e)
+	{
+		if (await _connector.ConfigureAsync(this, default))
 		{
-			_connector.Save().Serialize(_connectorFile);
+			await (await _connector.SaveAsync(default)).SerializeAsync(_fileSystem, _connectorFile, true, default);
 		}
 	}
 
@@ -57,7 +64,7 @@ public partial class MainWindow
 		{
 			Security = SecurityEditor.SelectedSecurity,
 			Portfolio = PortfolioEditor.SelectedPortfolio,
-			Price = decimal.Parse(TextBoxPrice.Text),
+			Price = TextBoxPrice.Text.To<decimal>(),
 			Volume = 1,
 			Side = Sides.Buy,
 		};
@@ -72,7 +79,7 @@ public partial class MainWindow
 		{
 			Security = SecurityEditor.SelectedSecurity,
 			Portfolio = PortfolioEditor.SelectedPortfolio,
-			Price = decimal.Parse(TextBoxPrice.Text),
+			Price = TextBoxPrice.Text.To<decimal>(),
 			Volume = 1,
 			Side = Sides.Sell,
 		};

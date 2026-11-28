@@ -8,9 +8,10 @@ using Key = ValueTuple<Portfolio, Security, string, Sides?, string, string, TPlu
 public interface IPositionStorage : IPositionProvider, IPortfolioProvider
 {
 	/// <summary>
-	/// Sync object.
+	/// Enter sync scope.
 	/// </summary>
-	SyncObject SyncRoot { get; }
+	/// <returns>Sync scope.</returns>
+	Lock.Scope EnterScope();
 
 	/// <summary>
 	/// Save portfolio.
@@ -44,7 +45,7 @@ public class InMemoryPositionStorage : IPositionStorage
 {
 	private readonly IPortfolioProvider _underlying;
 
-	private readonly CachedSynchronizedDictionary<string, Portfolio> _portfolios = new(StringComparer.InvariantCultureIgnoreCase);
+	private readonly CachedSynchronizedDictionary<string, Portfolio> _portfolios = new(StringComparer.OrdinalIgnoreCase);
 	private readonly CachedSynchronizedDictionary<Key, Position> _positions = [];
 
 	/// <summary>
@@ -71,7 +72,7 @@ public class InMemoryPositionStorage : IPositionStorage
 	public IEnumerable<Portfolio> Portfolios => _portfolios.CachedValues;
 
 	/// <inheritdoc />
-	public SyncObject SyncRoot => _positions.SyncRoot;
+	public Lock.Scope EnterScope() => _positions.EnterScope();
 
 	/// <inheritdoc />
 	public event Action<Position> NewPosition;
@@ -120,7 +121,7 @@ public class InMemoryPositionStorage : IPositionStorage
 
 		var isNew = false;
 
-		lock (_portfolios.SyncRoot)
+		using (_portfolios.EnterScope())
 		{
 			if (!_portfolios.ContainsKey(portfolio.Name))
 			{
@@ -141,7 +142,7 @@ public class InMemoryPositionStorage : IPositionStorage
 		var key = CreateKey(position);
 		var isNew = false;
 
-		lock (_positions.SyncRoot)
+		using (_positions.EnterScope())
 		{
 			if (!_positions.ContainsKey(key))
 			{

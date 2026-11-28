@@ -1,7 +1,5 @@
 namespace StockSharp.Algo;
 
-using Ecng.Linq;
-
 /// <summary>
 /// Provider of information about instruments supporting search using <see cref="SecurityTrie"/>.
 /// </summary>
@@ -15,15 +13,38 @@ public class FilterableSecurityProvider : Disposable, ISecurityProvider
 	/// Initializes a new instance of the <see cref="FilterableSecurityProvider"/>.
 	/// </summary>
 	/// <param name="provider">Security meta info provider.</param>
+	[Obsolete("Use CreateAsync method instead.")]
 	public FilterableSecurityProvider(ISecurityProvider provider)
+		: this(provider, true)
+	{
+		AddSecurities(_provider.LookupAllAsync().ToBlockingEnumerable());
+	}
+
+	private FilterableSecurityProvider(ISecurityProvider provider, bool subscribe)
 	{
 		_provider = provider ?? throw new ArgumentNullException(nameof(provider));
+
+		if (!subscribe)
+			return;
 
 		_provider.Added += AddSecurities;
 		_provider.Removed += RemoveSecurities;
 		_provider.Cleared += ClearSecurities;
+	}
 
-		AddSecurities(_provider.LookupAll());
+	/// <summary>
+	/// Creates the provider over everything <paramref name="provider"/> holds now, kept in step with it afterwards.
+	/// </summary>
+	/// <param name="provider">Security meta info provider.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>The provider.</returns>
+	public static async ValueTask<FilterableSecurityProvider> CreateAsync(ISecurityProvider provider, CancellationToken cancellationToken)
+	{
+		var filterable = new FilterableSecurityProvider(provider, true);
+
+		filterable.AddSecurities(await provider.LookupAllAsync().ToArrayAsync(cancellationToken));
+
+		return filterable;
 	}
 
 	/// <inheritdoc />
@@ -43,7 +64,7 @@ public class FilterableSecurityProvider : Disposable, ISecurityProvider
 		=> new(_trie.GetById(id));
 
 	/// <inheritdoc />
-	public IAsyncEnumerable<Security> LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
+	public IAsyncEnumerable<Security> LookupAsync(SecurityLookupMessage criteria)
 	{
 		if (criteria == null)
 			throw new ArgumentNullException(nameof(criteria));
@@ -59,16 +80,21 @@ public class FilterableSecurityProvider : Disposable, ISecurityProvider
 		if (!secId.IsEmpty())
 			securities = securities.Where(s => s.Id.EqualsIgnoreCase(secId));
 
-		return securities.Filter(criteria).TryLimitByCount(criteria).ToAsyncEnumerable2(cancellationToken);
+		return new SyncAsyncEnumerable<Security>(securities.Filter(criteria).TryLimitByCount(criteria));
 	}
 
 	async ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
 		=> (await LookupByIdAsync(id, cancellationToken))?.ToMessage();
 
-	async IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, [EnumeratorCancellation]CancellationToken cancellationToken)
+	IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria)
 	{
-		await foreach (var s in LookupAsync(criteria, cancellationToken).WithEnforcedCancellation(cancellationToken))
-			yield return s.ToMessage();
+		return Impl(this, criteria);
+
+		static async IAsyncEnumerable<SecurityMessage> Impl(FilterableSecurityProvider provider, SecurityLookupMessage criteria, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			await foreach (var s in provider.LookupAsync(criteria).WithEnforcedCancellation(cancellationToken))
+				yield return s.ToMessage();
+		}
 	}
 
 	private void AddSecurities(IEnumerable<Security> securities)

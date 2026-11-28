@@ -1,32 +1,32 @@
-namespace StockSharp.Algo;
+﻿namespace StockSharp.Algo;
 
 using StockSharp.Algo.Risk;
 
 partial class Connector
 {
-	private readonly SyncObject _marketTimerSync = new();
-	private Timer _marketTimer;
+	private readonly Lock _marketTimerSync = new();
+	private ControllablePeriodicTimer _marketTimer;
 	private readonly TimeMessage _marketTimeMessage = new();
 	private bool _isMarketTimeHandled;
 
 	private void CreateTimer()
 	{
-		lock (_marketTimerSync)
+		using (_marketTimerSync.EnterScope())
 		{
 			_isMarketTimeHandled = true;
 
 			if (_marketTimer != null)
 				return;
 
-			_marketTimer = ThreadingHelper
-				.Timer(() =>
+			_marketTimer = AsyncHelper
+				.CreatePeriodicTimer(async () =>
 				{
 					try
 					{
 						// TimeMsg required for notify invoke CurrentTimeChanged event (and active time based IMarketRule-s)
 						// No need to put _marketTimeMessage again, if it still in queue.
 
-						lock (_marketTimerSync)
+						using (_marketTimerSync.EnterScope())
 						{
 							if (_marketTimer == null || !_isMarketTimeHandled)
 								return;
@@ -34,27 +34,24 @@ partial class Connector
 							_isMarketTimeHandled = false;
 						}
 
-						_marketTimeMessage.LocalTime = CurrentTimeUtc;
-						SendOutMessage(_marketTimeMessage);
+						_marketTimeMessage.LocalTime = CurrentTime;
+						await SendOutMessageAsync(_marketTimeMessage, default);
 					}
 					catch (Exception ex)
 					{
 						LogError(ex);
 					}
 				})
-				.Interval(MarketTimeChangedInterval);
+				.Start(MarketTimeChangedInterval);
 		}
 	}
 
 	private void CloseTimer()
 	{
-		lock (_marketTimerSync)
+		using (_marketTimerSync.EnterScope())
 		{
-			if (_marketTimer != null)
-			{
-				_marketTimer.Dispose();
-				_marketTimer = null;
-			}
+			_marketTimer?.Dispose();
+			_marketTimer = null;
 
 			_isMarketTimeHandled = false;
 		}
@@ -65,7 +62,7 @@ partial class Connector
 
 	private readonly ResetMessage _disposeMessage = new();
 
-	private void AdapterOnNewOutMessage(Message message)
+	private ValueTask AdapterOnNewOutMessage(Message message, CancellationToken cancellationToken)
 	{
 		if (message.IsBack())
 		{
@@ -89,16 +86,11 @@ partial class Connector
 				// offline (back) and risk managers can generate the message
 				_entityCache.TryAddMassCancelationId(cancelMsg.TransactionId);
 			}
-			else if (message.Type == ExtendedMessageTypes.SubscriptionSecurityAll)
-			{
-				_subscriptionManager.SubscribeAll((SubscriptionSecurityAllMessage)message);
-				return;
-			}
-
-			SendInMessage(message);
+			
+			return SendInMessageAsync(message, cancellationToken);
 		}
-		else
-			SendOutMessage(message);
+
+		return SendOutMessageAsync(message, cancellationToken);
 	}
 
 	private IMessageChannel _inMessageChannel;
@@ -116,14 +108,14 @@ partial class Connector
 
 			if (_inMessageChannel != null)
 			{
-				_inMessageChannel.NewOutMessage -= InMessageChannelOnNewOutMessage;
+				_inMessageChannel.NewOutMessageAsync -= InMessageChannelOnNewOutMessage;
 				_inMessageChannel.Dispose();
 			}
 
 			_inMessageChannel = value;
 
 			if (_inMessageChannel != null)
-				_inMessageChannel.NewOutMessage += InMessageChannelOnNewOutMessage;
+				_inMessageChannel.NewOutMessageAsync += InMessageChannelOnNewOutMessage;
 		}
 	}
 
@@ -142,20 +134,40 @@ partial class Connector
 
 			if (_outMessageChannel != null)
 			{
-				_outMessageChannel.NewOutMessage -= OutMessageChannelOnNewOutMessage;
+				_outMessageChannel.NewOutMessageAsync -= OutMessageChannelOnNewOutMessage;
 				_outMessageChannel.Dispose();
 			}
 
 			_outMessageChannel = value;
 
 			if (_outMessageChannel != null)
-				_outMessageChannel.NewOutMessage += OutMessageChannelOnNewOutMessage;
+				_outMessageChannel.NewOutMessageAsync += OutMessageChannelOnNewOutMessage;
 		}
 	}
 
-	private void InMessageChannelOnNewOutMessage(Message message)
+	/// <summary>
+	/// What of the cache one of the two places a request passes answers with.
+	/// </summary>
+	private sealed class CacheSnapshots(ISnapshotHolder cache, Func<ISubscriptionMessage, bool> isAnswered) : ISnapshotHolder
 	{
-		_inAdapter?.SendInMessage(message);
+		IEnumerable<Message> ISnapshotHolder.GetSnapshot(ISubscriptionMessage subscription)
+		{
+			if (subscription is null)
+				throw new ArgumentNullException(nameof(subscription));
+
+			return isAnswered(subscription) ? cache.GetSnapshot(subscription) : [];
+		}
+	}
+
+	private static bool IsState(ISubscriptionMessage subscription)
+		=> subscription.DataType == DataType.Transactions || subscription.DataType == DataType.PositionChanges;
+
+	private async ValueTask InMessageChannelOnNewOutMessage(Message message, CancellationToken cancellationToken)
+	{
+		if (SupportSnapshots)
+			_stateSnapshots.ProcessInMessage(message);
+
+		await (_inAdapter?.SendInMessageAsync(message, cancellationToken) ?? default);
 
 		if (message != _disposeMessage)
 			return;
@@ -165,17 +177,32 @@ partial class Connector
 		OutMessageChannel = null;
 	}
 
-	private void OutMessageChannelOnNewOutMessage(Message message)
+	private ValueTask OutMessageChannelOnNewOutMessage(Message message, CancellationToken cancellationToken)
 	{
-		OnProcessMessage(message);
+		if (!SupportSnapshots)
+			return OnProcessMessage(message, cancellationToken);
+
+		var (forward, snapshots) = _stateSnapshots.ProcessOutMessage(message);
+
+		return snapshots.Length == 0
+			? OnProcessMessage(forward, cancellationToken)
+			: ProcessWithSnapshotsAsync(forward, snapshots, cancellationToken);
 	}
 
-	private IMessageAdapter _inAdapter;
+	private async ValueTask ProcessWithSnapshotsAsync(Message message, Message[] snapshots, CancellationToken cancellationToken)
+	{
+		await OnProcessMessage(message, cancellationToken);
+
+		foreach (var snapshot in snapshots)
+			await OnProcessMessage(snapshot, cancellationToken);
+	}
+
+	private IMessageAdapterWrapper _inAdapter;
 
 	/// <summary>
 	/// Inner message adapter.
 	/// </summary>
-	public IMessageAdapter InnerAdapter
+	public IMessageAdapterWrapper InnerAdapter
 	{
 		get => _inAdapter;
 		set
@@ -185,7 +212,7 @@ partial class Connector
 
 			if (_inAdapter != null)
 			{
-				_inAdapter.NewOutMessage -= AdapterOnNewOutMessage;
+				_inAdapter.NewOutMessageAsync -= AdapterOnNewOutMessage;
 			}
 
 			if (_adapter != null)
@@ -217,6 +244,8 @@ partial class Connector
 
 			if (_adapter != null)
 			{
+				_subscriptionManager.TransactionIdGenerator = _adapter.TransactionIdGenerator;
+
 				_adapter.InnerAdapters.Added += InnerAdaptersOnAdded;
 				_adapter.InnerAdapters.Removed += InnerAdaptersOnRemoved;
 				_adapter.InnerAdapters.Cleared += InnerAdaptersOnCleared;
@@ -225,7 +254,7 @@ partial class Connector
 					InnerAdaptersOnAdded(inner);
 			}
 
-			_inAdapter.NewOutMessage += AdapterOnNewOutMessage;
+			_inAdapter.NewOutMessageAsync += AdapterOnNewOutMessage;
 		}
 	}
 
@@ -253,7 +282,7 @@ partial class Connector
 
 				//SendInMessage(new ResetMessage());
 
-				_inAdapter.NewOutMessage -= AdapterOnNewOutMessage;
+				_inAdapter.NewOutMessageAsync -= AdapterOnNewOutMessage;
 				_inAdapter.Dispose();
 
 				//if (_inAdapter != _adapter)
@@ -265,6 +294,8 @@ partial class Connector
 
 			if (_adapter != null)
 			{
+				_subscriptionManager.TransactionIdGenerator = _adapter.TransactionIdGenerator;
+
 				_adapter.InnerAdapters.Added += InnerAdaptersOnAdded;
 				_adapter.InnerAdapters.Removed += InnerAdaptersOnRemoved;
 				_adapter.InnerAdapters.Cleared += InnerAdaptersOnCleared;
@@ -296,7 +327,7 @@ partial class Connector
 					_inAdapter = new BasketSecurityMessageAdapter(_inAdapter, this, BasketSecurityProcessorProvider, ExchangeInfoProvider) { OwnInnerAdapter = true };
 
 				if (SupportSnapshots)
-					_inAdapter = new SnapshotHolderMessageAdapter(_inAdapter, _entityCache) { OwnInnerAdapter = true };
+					_inAdapter = new SnapshotHolderMessageAdapter(_inAdapter, _chainSnapshots) { OwnInnerAdapter = true };
 
 				if (SupportAssociatedSecurity)
 					_inAdapter = new AssociatedSecurityAdapter(_inAdapter) { OwnInnerAdapter = true };
@@ -304,7 +335,7 @@ partial class Connector
 				if (SupportFilteredMarketDepth)
 					_inAdapter = new FilteredMarketDepthAdapter(_inAdapter) { OwnInnerAdapter = true };
 
-				_inAdapter.NewOutMessage += AdapterOnNewOutMessage;
+				_inAdapter.NewOutMessageAsync += AdapterOnNewOutMessage;
 			}
 		}
 	}
@@ -323,7 +354,10 @@ partial class Connector
 				return;
 
 			if (value)
-				EnableAdapter(a => new BasketSecurityMessageAdapter(a, this, BasketSecurityProcessorProvider, ExchangeInfoProvider) { OwnInnerAdapter = true }, typeof(BufferMessageAdapter));
+				EnableAdapter(
+					a => new BasketSecurityMessageAdapter(a, this, BasketSecurityProcessorProvider, ExchangeInfoProvider) { OwnInnerAdapter = true },
+					typeof(BufferMessageAdapter),
+					typeof(SnapshotHolderMessageAdapter), typeof(AssociatedSecurityAdapter), typeof(FilteredMarketDepthAdapter));
 			else
 				DisableAdapter<BasketSecurityMessageAdapter>();
 
@@ -367,7 +401,10 @@ partial class Connector
 				return;
 
 			if (value)
-				EnableAdapter(a => new SnapshotHolderMessageAdapter(a, _entityCache) { OwnInnerAdapter = true }, typeof(BasketSecurityMessageAdapter));
+				EnableAdapter(
+					a => new SnapshotHolderMessageAdapter(a, _chainSnapshots) { OwnInnerAdapter = true },
+					typeof(BasketSecurityMessageAdapter),
+					typeof(AssociatedSecurityAdapter), typeof(FilteredMarketDepthAdapter));
 			else
 				DisableAdapter<SnapshotHolderMessageAdapter>();
 
@@ -389,7 +426,10 @@ partial class Connector
 				return;
 
 			if (value)
-				EnableAdapter(a => new AssociatedSecurityAdapter(a) { OwnInnerAdapter = true }, typeof(SnapshotHolderMessageAdapter));
+				EnableAdapter(
+					a => new AssociatedSecurityAdapter(a) { OwnInnerAdapter = true },
+					typeof(SnapshotHolderMessageAdapter),
+					typeof(FilteredMarketDepthAdapter));
 			else
 				DisableAdapter<AssociatedSecurityAdapter>();
 
@@ -406,7 +446,7 @@ partial class Connector
 	/// <summary>
 	/// Storage buffer.
 	/// </summary>
-	public StorageBuffer Buffer { get; }
+	public IStorageBuffer Buffer { get; }
 
 	private (IMessageAdapter prev, IMessageAdapter adapter, IMessageAdapter next) GetAdapter(Type type)
 	{
@@ -415,7 +455,7 @@ partial class Connector
 		if (adapter == null)
 			return default;
 
-		var prev = (adapter as IMessageAdapterWrapper)?.InnerAdapter;
+		var prev = adapter?.InnerAdapter;
 		var next = (IMessageAdapter)null;
 
 		while (true)
@@ -424,12 +464,12 @@ partial class Connector
 				return (prev, adapter, next);
 
 			next = adapter;
-			adapter = prev;
+			adapter = prev as IMessageAdapterWrapper;
 
 			if (adapter == null)
 				return default;
 
-			prev = (adapter as IMessageAdapterWrapper)?.InnerAdapter;
+			prev = adapter?.InnerAdapter;
 		}
 	}
 
@@ -439,12 +479,12 @@ partial class Connector
 		return GetAdapter(typeof(T));
 	}
 
-	private void EnableAdapter(Func<IMessageAdapter, IMessageAdapterWrapper> create, Type type)
+	private void EnableAdapter(Func<IMessageAdapter, IMessageAdapterWrapper> create, Type innerType, params Type[] outerTypes)
 	{
 		if (_inAdapter == null)
 			return;
 
-		var tuple = type != null ? GetAdapter(type) : default;
+		var tuple = innerType != null ? GetAdapter(innerType) : default;
 		var adapter = tuple.adapter;
 
 		if (adapter != null)
@@ -471,15 +511,26 @@ partial class Connector
 			//}
 		}
 		else
+		{
+			foreach (var outerType in outerTypes)
+			{
+				if (GetAdapter(outerType).adapter is not IMessageAdapterWrapper outer)
+					continue;
+
+				outer.InnerAdapter = create(outer.InnerAdapter);
+				return;
+			}
+
 			AddAdapter(create);
+		}
 	}
 
 	private void AddAdapter(Func<IMessageAdapter, IMessageAdapterWrapper> create)
 	{
-		_inAdapter.NewOutMessage -= AdapterOnNewOutMessage;
+		_inAdapter.NewOutMessageAsync -= AdapterOnNewOutMessage;
 
 		_inAdapter = create(_inAdapter);
-		_inAdapter.NewOutMessage += AdapterOnNewOutMessage;
+		_inAdapter.NewOutMessageAsync += AdapterOnNewOutMessage;
 	}
 
 	private void DisableAdapter<T>()
@@ -495,10 +546,10 @@ partial class Connector
 
 		if (nextWrapper == null)
 		{
-			adapterWrapper.NewOutMessage -= AdapterOnNewOutMessage;
+			adapterWrapper.NewOutMessageAsync -= AdapterOnNewOutMessage;
 
-			_inAdapter = adapterWrapper.InnerAdapter;
-			_inAdapter.NewOutMessage += AdapterOnNewOutMessage;
+			_inAdapter = (IMessageAdapterWrapper)adapterWrapper.InnerAdapter;
+			_inAdapter.NewOutMessageAsync += AdapterOnNewOutMessage;
 		}
 		else
 			nextWrapper.InnerAdapter = adapterWrapper.InnerAdapter;
@@ -542,59 +593,77 @@ partial class Connector
 	/// </summary>
 	public StorageMetaInfoMessageAdapter StorageAdapter { get; private set; }
 
-	private bool SendMessage(IMessageChannel channel, Message message)
+	private ValueTask SendMessage(IMessageChannel channel, Message message, CancellationToken cancellationToken)
 	{
 		if (channel is null)
-			return false;
+			return default;
 
 		message.TryInitLocalTime(this);
 
 		if (!channel.IsOpened())
 			channel.Open();
 
-		return channel.SendInMessage(message);
+		return channel.SendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	public bool SendInMessage(Message message)
-		=> SendMessage(InMessageChannel, message);
+	public ValueTask SendInMessageAsync(Message message, CancellationToken cancellationToken)
+		=> SendMessage(InMessageChannel, message, cancellationToken);
 
 	/// <inheritdoc />
+	public ValueTask SendOutMessageAsync(Message message, CancellationToken cancellationToken)
+		=> SendMessage(OutMessageChannel, message, cancellationToken);
+
+	/// <inheritdoc />
+	[Obsolete("Use SendInMessageAsync instead.")]
+	public void SendInMessage(Message message)
+		=> _ = SendInMessageAsync(message, default);
+
+	/// <inheritdoc />
+	[Obsolete("Use SendOutMessageAsync instead.")]
 	public void SendOutMessage(Message message)
-		=> SendMessage(OutMessageChannel, message);
+		=> _ = SendOutMessageAsync(message, default);
 
 	/// <summary>
 	/// Send error message.
 	/// </summary>
 	/// <param name="error">Error details.</param>
+	[Obsolete("Blocking sync-over-async wrapper. Use SendOutErrorAsync instead.")]
 	public void SendOutError(Exception error)
-	{
-		SendOutMessage(error.ToErrorMessage());
-	}
+		=> AsyncHelper.Run(() => SendOutErrorAsync(error, default));
+
+	/// <summary>
+	/// Send error message.
+	/// </summary>
+	/// <param name="error">Error details.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public ValueTask SendOutErrorAsync(Exception error, CancellationToken cancellationToken)
+		=> SendOutMessageAsync(error.ToErrorMessage(), cancellationToken);
 
 	/// <summary>
 	/// Process message.
 	/// </summary>
 	/// <param name="message">Message.</param>
-	protected virtual void OnProcessMessage(Message message)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected virtual async ValueTask OnProcessMessage(Message message, CancellationToken cancellationToken)
 	{
 		if (message.Type is not MessageTypes.Time and not MessageTypes.QuoteChange)
 			LogVerbose("BP:{0}", message);
 
 		ProcessTimeInterval(message);
 
-		RaiseNewMessage(message);
+		await RaiseNewMessage(message, cancellationToken);
 
 		try
 		{
 			switch (message.Type)
 			{
 				case MessageTypes.Connect:
-					ProcessConnectMessage((ConnectMessage)message);
+					await ProcessConnectMessage((ConnectMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.Disconnect:
-					ProcessDisconnectMessage((DisconnectMessage)message);
+					await ProcessDisconnectMessageAsync((DisconnectMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.ConnectionLost:
@@ -606,7 +675,7 @@ partial class Connector
 					break;
 
 				case MessageTypes.QuoteChange:
-					ProcessQuotesMessage((QuoteChangeMessage)message);
+					await ProcessQuotesMessage((QuoteChangeMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.Board:
@@ -618,7 +687,7 @@ partial class Connector
 					break;
 
 				case MessageTypes.Security:
-					ProcessSecurityMessage((SecurityMessage)message);
+					await ProcessSecurityMessage((SecurityMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.DataTypeInfo:
@@ -626,15 +695,15 @@ partial class Connector
 					break;
 
 				case MessageTypes.Level1Change:
-					ProcessLevel1ChangeMessage((Level1ChangeMessage)message);
+					await ProcessLevel1ChangeMessage((Level1ChangeMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.News:
-					ProcessNewsMessage((NewsMessage)message);
+					await ProcessNewsMessage((NewsMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.Execution:
-					ProcessExecutionMessage((ExecutionMessage)message);
+					await ProcessExecutionMessage((ExecutionMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.Portfolio:
@@ -642,7 +711,7 @@ partial class Connector
 					break;
 
 				case MessageTypes.PositionChange:
-					ProcessPositionChangeMessage((PositionChangeMessage)message);
+					await ProcessPositionChangeMessage((PositionChangeMessage)message, cancellationToken);
 					break;
 
 				//case MessageTypes.Time:
@@ -653,7 +722,7 @@ partial class Connector
 					break;
 
 				case MessageTypes.SubscriptionFinished:
-					ProcessSubscriptionFinishedMessage((SubscriptionFinishedMessage)message);
+					await ProcessSubscriptionFinishedMessage((SubscriptionFinishedMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.SubscriptionOnline:
@@ -665,7 +734,7 @@ partial class Connector
 					break;
 
 				case ExtendedMessageTypes.RemoveSecurity:
-					ProcessSecurityRemoveMessage((SecurityRemoveMessage)message);
+					await ProcessSecurityRemoveMessage((SecurityRemoveMessage)message, cancellationToken);
 					break;
 
 				case MessageTypes.ChangePassword:
@@ -745,7 +814,7 @@ partial class Connector
 		}
 	}
 
-	private void ProcessSubscriptionFinishedMessage(SubscriptionFinishedMessage message)
+	private async ValueTask ProcessSubscriptionFinishedMessage(SubscriptionFinishedMessage message, CancellationToken cancellationToken)
 	{
 		var subscription = _subscriptionManager.ProcessSubscriptionFinishedMessage(message, out var items);
 
@@ -756,21 +825,27 @@ partial class Connector
 		{
 			if (subscription.DataType == DataType.Securities)
 			{
-				var secMsgs = message.Body.ExtractSecurities().ToArray();
+				var secMsgs = new List<SecurityMessage>();
 
-				foreach (var secMsg in secMsgs)
-					ProcessSecurityMessage(secMsg);
+				await foreach (var secMsg in message.Body.ExtractSecuritiesAsync().WithCancellation(cancellationToken))
+				{
+					await ProcessSecurityMessage(secMsg, cancellationToken);
+					secMsgs.Add(secMsg);
+				}
 
-				items = items.Concat(secMsgs);
+				items = [.. items, .. secMsgs];
 			}
 			else if (subscription.DataType == DataType.Board)
 			{
-				var boardMsgs = message.Body.ExtractBoards().ToArray();
+				var boardMsgs = new List<BoardMessage>();
 
-				foreach (var boardMsg in boardMsgs)
+				await foreach (var boardMsg in message.Body.ExtractBoardsAsync().WithCancellation(cancellationToken))
+				{
 					ProcessBoardMessage(boardMsg);
+					boardMsgs.Add(boardMsg);
+				}
 
-				items = items.Concat(boardMsgs);
+				items = [.. items, .. boardMsgs];
 			}
 		}
 
@@ -791,6 +866,31 @@ partial class Connector
 		ProcessSubscriptionResult(subscription, items);
 	}
 
+	/// <summary>
+	/// While an order book or a tick stream runs it is the authority on the Level1 fields it carries and
+	/// what Level1 says about them is ignored. That ends with the stream: once the last one for the
+	/// security is gone, Level1 is the only source left and has to report those fields again, or the
+	/// caller is shown the final value of a stream that ended as if it were the current market.
+	/// </summary>
+	private void ReleaseLevel1Ownership(Subscription subscription)
+	{
+		var dataType = subscription.DataType;
+
+		if (dataType != DataType.MarketDepth && dataType != DataType.Ticks)
+			return;
+
+		if (subscription.SecurityId is not SecurityId secId)
+			return;
+
+		foreach (var other in _subscriptionManager.Subscriptions)
+		{
+			if (other != subscription && other.DataType == dataType && other.SecurityId == secId && other.State.IsActive())
+				return;
+		}
+
+		_entityCache.ReleaseLevel1Ownership(secId, dataType);
+	}
+
 	private void ProcessSubscriptionResult(Subscription subscription, object[] items)
 	{
 		T[] typed<T>() => items.Cast<T>().ToArray();
@@ -805,23 +905,23 @@ partial class Connector
 		}
 	}
 
-	private void ProcessSecurityRemoveMessage(SecurityRemoveMessage message)
+	private async ValueTask ProcessSecurityRemoveMessage(SecurityRemoveMessage message, CancellationToken cancellationToken)
 	{
 		if (message == null)
 			throw new ArgumentNullException(nameof(message));
 
 		var securityId = message.SecurityId;
 
-		var security = SecurityStorage.LookupById(securityId);
+		var security = await SecurityStorage.LookupByIdAsync(securityId, cancellationToken);
 
 		if (security != null)
 		{
-			SecurityStorage.Delete(security);
+			await SecurityStorage.DeleteAsync(security, cancellationToken);
 			_removed?.Invoke([security]);
 		}
 	}
 
-	private void ProcessConnectMessage(ConnectMessage message)
+	private async ValueTask ProcessConnectMessage(ConnectMessage message, CancellationToken cancellationToken)
 	{
 		var adapter = message.Adapter;
 		var error = message.Error;
@@ -830,7 +930,7 @@ partial class Connector
 		{
 			if (adapter == Adapter)
 			{
-				_subscriptionManager.HandleConnected([.. _subscriptionsOnConnect.Cache.Where(s => Adapter.IsMessageSupported(s.SubscriptionMessage.Type))]);
+				await ApplySubscriptionManagerActionsAsync(_subscriptionManager.HandleConnected(subscription => Adapter.IsMessageSupported(subscription.SubscriptionMessage.Type)), cancellationToken);
 
 				// raise event after re subscriptions cause handler on Connected event can send some subscriptions
 				RaiseConnected();
@@ -847,7 +947,7 @@ partial class Connector
 		}
 	}
 
-	private void ProcessDisconnectMessage(DisconnectMessage message)
+	private async ValueTask ProcessDisconnectMessageAsync(DisconnectMessage message, CancellationToken cancellationToken)
 	{
 		var adapter = message.Adapter;
 		var error = message.Error;
@@ -855,7 +955,7 @@ partial class Connector
 		if (error == null)
 		{
 			if (adapter == Adapter)
-				RaiseDisconnected();
+				await RaiseDisconnectedAsync(cancellationToken);
 			else
 				RaiseDisconnectedEx(adapter);
 		}
@@ -906,16 +1006,16 @@ partial class Connector
 		RaiseReceived(board, subscriptions, BoardReceived);
 	}
 
-	private void ProcessSecurityMessage(SecurityMessage message)
+	private async ValueTask ProcessSecurityMessage(SecurityMessage message, CancellationToken cancellationToken)
 	{
-		var security = GetSecurity(message.SecurityId, s =>
+		var security = await GetSecurityAsync(message.SecurityId, s =>
 		{
 			if (!UpdateSecurityByDefinition)
 				return false;
 
 			s.ApplyChanges(message, ExchangeInfoProvider, OverrideSecurityData);
 			return true;
-		});
+		}, cancellationToken);
 
 		var subscriptions = _subscriptionManager.ProcessLookupResponse(message, security);
 		RaiseReceived(security, subscriptions, SecurityReceived);
@@ -929,28 +1029,33 @@ partial class Connector
 		RaiseReceived(dt, message, DataTypeReceived);
 	}
 
-	private void ProcessLevel1ChangeMessage(Level1ChangeMessage message)
+	private async ValueTask ProcessLevel1ChangeMessage(Level1ChangeMessage message, CancellationToken cancellationToken)
 	{
 		Security security = null;
 
-		if (RaiseReceived(message, message, RaiseLevel1Received, out var anyCanOnline) == false)
+		if (RaiseReceived(message, message, RaiseLevel1Received, out var anyCanOnline) != true)
 		{
-			security = EnsureGetSecurity(message);
-			
-			if (anyCanOnline != true || _entityCache.HasLevel1Info(security))
+			if (anyCanOnline != true)
+				return;
+
+			security = await EnsureGetSecurityAsync(message, cancellationToken);
+
+			if (_entityCache.HasLevel1Info(security))
 				return;
 		}
 
+#pragma warning disable CS0618 // Type or member is obsolete
 		if (UpdateSecurityByLevel1)
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			security.ApplyChanges(message);
 		}
+#pragma warning restore CS0618 // Type or member is obsolete
 
 		if (ValuesChanged is not null)
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			var time = message.ServerTime;
 			var info = _entityCache.GetSecurityValues(security, time);
@@ -992,7 +1097,7 @@ partial class Connector
 			}
 
 			if (changes.Count > 0)
-				RaiseValuesChanged(security, message.Changes, message.ServerTime, message.LocalTime);
+				RaiseValuesChanged(security, changes, message.ServerTime, message.LocalTime);
 		}
 	}
 
@@ -1047,11 +1152,8 @@ partial class Connector
 		RaiseReceived(portfolio, message, PortfolioReceived);
 	}
 
-	private void ProcessPositionChangeMessage(PositionChangeMessage message)
+	private async ValueTask ProcessPositionChangeMessage(PositionChangeMessage message, CancellationToken cancellationToken)
 	{
-		if (!message.StrategyId.IsEmpty())
-			return;
-
 		Portfolio portfolio;
 
 		if (message.IsMoney())
@@ -1068,31 +1170,34 @@ partial class Connector
 			RaiseReceived(portfolio, message, PortfolioReceived);
 		}
 
-		var security = EnsureGetSecurity(message);
+		var security = await EnsureGetSecurityAsync(message, cancellationToken);
 		portfolio = LookupByPortfolioName(message.PortfolioName);
 
+		var entityMessage = message;
 		var valueInLots = message.TryGetDecimal(PositionChangeTypes.CurrentValueInLots);
 		if (valueInLots != null)
 		{
-			if (!message.Changes.ContainsKey(PositionChangeTypes.CurrentValue))
+			entityMessage = message.TypedClone();
+
+			if (!entityMessage.Changes.ContainsKey(PositionChangeTypes.CurrentValue))
 			{
-				var currValue = (decimal)valueInLots / (security.VolumeStep ?? 1);
-				message.Add(PositionChangeTypes.CurrentValue, currValue);
+				var currValue = valueInLots.Value * (security.Multiplier ?? 1);
+				entityMessage.Add(PositionChangeTypes.CurrentValue, currValue);
 			}
 
-			message.Changes.Remove(PositionChangeTypes.CurrentValueInLots);
+			entityMessage.Changes.Remove(PositionChangeTypes.CurrentValueInLots);
 		}
 
 		var position = GetPosition(portfolio, security, message.StrategyId, message.Side, message.ClientCode, message.DepoName, message.LimitType, message.Description);
-		position.ApplyChanges(message);
+		position.ApplyChanges(entityMessage);
 
 		RaisePositionChanged(position);
 		RaiseReceived(position, message, PositionReceived);
 	}
 
-	private void ProcessNewsMessage(NewsMessage message)
+	private async ValueTask ProcessNewsMessage(NewsMessage message, CancellationToken cancellationToken)
 	{
-		var security = message.SecurityId == null ? null : GetSecurity(message.SecurityId.Value);
+		var security = message.SecurityId == null ? null : await GetSecurityAsync(message.SecurityId.Value, cancellationToken);
 
 		var news = _entityCache.ProcessNewsMessage(security, message);
 
@@ -1100,13 +1205,15 @@ partial class Connector
 			return;
 	}
 
-	private void ProcessQuotesMessage(QuoteChangeMessage message)
+	private async ValueTask ProcessQuotesMessage(QuoteChangeMessage message, CancellationToken cancellationToken)
 	{
-		if (RaiseReceived(message, message, OrderBookReceived) == false)
+		if (RaiseReceived(message, message, OrderBookReceived) != true)
 			return;
 
 		if (message.IsFiltered || message.State != null)
 			return;
+
+		_entityCache.UpdateOrderBookSnapshot(message);
 
 		var bestBid = message.GetBestBid();
 		var bestAsk = message.GetBestAsk();
@@ -1117,7 +1224,7 @@ partial class Connector
 
 		if (ValuesChanged is not null && !fromLevel1 && !Adapter.Level1Extend && (bestBid != null || bestAsk != null))
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			var info = _entityCache.GetSecurityValues(security, time);
 
@@ -1156,9 +1263,10 @@ partial class Connector
 			RaiseValuesChanged(security, changes, message.ServerTime, message.LocalTime);
 		}
 
+#pragma warning disable CS0618 // Type or member is obsolete
 		if (UpdateSecurityLastQuotes)
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			var updated = false;
 
@@ -1189,11 +1297,11 @@ partial class Connector
 						if (bid.BoardCode.IsEmpty())
 							continue;
 
-						var innerSecurity = GetSecurity(new SecurityId
+						var innerSecurity = await GetSecurityAsync(new SecurityId
 						{
 							SecurityCode = security.Code,
 							BoardCode = bid.BoardCode
-						});
+						}, cancellationToken);
 
 						var info = changedSecurities.SafeAdd(innerSecurity);
 
@@ -1212,11 +1320,11 @@ partial class Connector
 						if (ask.BoardCode.IsEmpty())
 							continue;
 
-						var innerSecurity = GetSecurity(new SecurityId
+						var innerSecurity = await GetSecurityAsync(new SecurityId
 						{
 							SecurityCode = security.Code,
 							BoardCode = ask.BoardCode
-						});
+						}, cancellationToken);
 
 						var info = changedSecurities.SafeAdd(innerSecurity);
 
@@ -1232,6 +1340,7 @@ partial class Connector
 				}
 			}
 		}
+#pragma warning restore CS0618 // Type or member is obsolete
 	}
 
 	private void ProcessOrderLogMessage(ExecutionMessage message)
@@ -1240,16 +1349,16 @@ partial class Connector
 			return;
 	}
 
-	private void ProcessTradeMessage(ExecutionMessage message)
+	private async ValueTask ProcessTradeMessage(ExecutionMessage message, CancellationToken cancellationToken)
 	{
-		if (RaiseReceived(message, message, TickTradeReceived) == false)
+		if (RaiseReceived(message, message, TickTradeReceived) != true)
 			return;
 
 		Security security = null;
 
 		if (ValuesChanged is not null)
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			var time = message.ServerTime;
 			var info = _entityCache.GetSecurityValues(security, time);
@@ -1306,12 +1415,14 @@ partial class Connector
 			RaiseValuesChanged(security, changes, message.ServerTime, message.LocalTime);
 		}
 
+#pragma warning disable CS0618 // Type or member is obsolete
 		if (UpdateSecurityLastQuotes)
 		{
-			security ??= EnsureGetSecurity(message);
+			security ??= await EnsureGetSecurityAsync(message, cancellationToken);
 
 			security.LastTick = message;
 		}
+#pragma warning restore CS0618 // Type or member is obsolete
 	}
 
 	private void ProcessOrderMessage(Order o, Security security, ExecutionMessage message, long transactionId/*, bool isStatusRequest*/)
@@ -1410,7 +1521,7 @@ partial class Connector
 		RaiseReceived(trade, message, OwnTradeReceived);
 	}
 
-	private void ProcessTransactionMessage(ExecutionMessage message)
+	private async ValueTask ProcessTransactionMessage(ExecutionMessage message, CancellationToken cancellationToken)
 	{
 		var originId = message.OriginalTransactionId;
 
@@ -1464,7 +1575,7 @@ partial class Connector
 				return;
 			}
 
-			security = EnsureGetSecurity(message);
+			security = await EnsureGetSecurityAsync(message, cancellationToken);
 
 			if (transactionId == 0 && isStatusRequest)
 				transactionId = TransactionIdGenerator.GetNextId();
@@ -1492,12 +1603,12 @@ partial class Connector
 			throw new ArgumentOutOfRangeException(nameof(message), message.DataType, LocalizedStrings.UnknownType.Put(message));
 	}
 
-	private void ProcessExecutionMessage(ExecutionMessage message)
+	private async ValueTask ProcessExecutionMessage(ExecutionMessage message, CancellationToken cancellationToken)
 	{
 		if (message.DataType == DataType.Transactions)
-			ProcessTransactionMessage(message);
+			await ProcessTransactionMessage(message, cancellationToken);
 		else if (message.DataType == DataType.Ticks)
-			ProcessTradeMessage(message);
+			await ProcessTradeMessage(message, cancellationToken);
 		else if (message.DataType == DataType.OrderLog)
 			ProcessOrderLogMessage(message);
 		else

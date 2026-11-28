@@ -1,6 +1,7 @@
 ﻿namespace StockSharp.Diagram.Elements;
 
 using StockSharp.Alerts;
+using StockSharp.Configuration;
 
 /// <summary>
 /// Notification element (sound, window etc.) for specific market events.
@@ -121,7 +122,7 @@ public sealed class AlertDiagramElement : DiagramElement
 		if (message.IsEmpty())
 			return;
 
-		var svc = AlertServicesRegistry.TryNotificationService;
+		var svc = Strategy.GetAlertService();
 
 		if (svc is null)
 			return;
@@ -132,6 +133,12 @@ public sealed class AlertDiagramElement : DiagramElement
 		var caption = Caption;
 		var lvl = LogLevel;
 
-		_ = svc.NotifyAsync(type, channelId, lvl, caption, message, time, default);
+		svc.NotifyAsync(type, channelId, lvl, caption, message, time, default)
+			.AsTask()
+			.ContinueWith(t =>
+			{
+				if (t.IsFaulted && t.Exception is not null)
+					Strategy.AddErrorLog(t.Exception);
+			});
 	}
 }

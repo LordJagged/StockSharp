@@ -49,6 +49,9 @@ public class RiskPositionSizeRule : RiskRule
 		if (currValue == null)
 			return false;
 
+		if (Position == 0)
+			return false; // No limit when Position is 0
+
 		if (Position > 0)
 			return currValue >= Position;
 		else
@@ -56,17 +59,17 @@ public class RiskPositionSizeRule : RiskRule
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(Position), Position);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		Position = storage.GetValue<decimal>(nameof(Position));
 	}

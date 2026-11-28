@@ -10,6 +10,8 @@ open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
 
+open FSharp.Control
+
 open StockSharp.Algo.Analytics
 open StockSharp.Algo.Storages
 open StockSharp.Algo.Indicators
@@ -35,51 +37,57 @@ type IndicatorScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // create 2 panes for candles (close prices) and indicator (ROC) series
-                let candleChart = panel.CreateChart<DateTime, decimal>()
-                let indicatorChart = panel.CreateChart<DateTime, decimal>()
+            task {
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
+                else
+                    // create 2 panes for candles (close prices) and indicator (ROC) series
+                    let candleChart = panel.CreateChart<DateTime, decimal>()
+                    let indicatorChart = panel.CreateChart<DateTime, decimal>()
+                    let mutable idx = 0
 
-                // process each security
-                for security in securities do
-                    // stop calculation if user cancels script execution
-                    if cancellationToken.IsCancellationRequested then
-                        ()
-                    else
-                        // dictionaries to store candle close prices and ROC values
-                        let candlesSeries = Dictionary<DateTime, decimal>()
-                        let indicatorSeries = Dictionary<DateTime, decimal>()
+                    // process each security
+                    for security in securities do
+                        // stop calculation if user cancels script execution
+                        if not cancellationToken.IsCancellationRequested then
+                            idx <- idx + 1
+                            logs.LogInfo("Processing {0} of {1}: {2}...", idx, securities.Length, security)
 
-                        // create ROC indicator
-                        let roc = RateOfChange()
+                            // dictionaries to store candle close prices and ROC values
+                            let candlesSeries = Dictionary<DateTime, decimal>()
+                            let indicatorSeries = Dictionary<DateTime, decimal>()
 
-                        // get candle storage
-                        let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+                            // create ROC indicator
+                            let roc = RateOfChange()
 
-                        // load candles in the specified date range
-                        let candles = candleStorage.Load(fromDate, toDate)
+                            // get candle storage
+                            let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+                            let mutable prevDate = DateOnly.MinValue
 
-                        // fill close-price and indicator series
-                        for candle in candles do
-                            candlesSeries.[candle.OpenTime] <- candle.ClosePrice
-                            // Process each candle in the ROC indicator, get result as decimal
-                            indicatorSeries.[candle.OpenTime] <- roc.Process(candle).ToDecimal()
+                            // load candles and fill series
+                            do! candleStorage.LoadAsync(fromDate, toDate)
+                                |> TaskSeq.iter (fun candle ->
+                                    let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                    if currDate <> prevDate then
+                                        prevDate <- currDate
+                                        logs.LogInfo("  {0}...", currDate)
 
-                        // draw close prices on candleChart
-                        candleChart.Append(
-                            sprintf "%O (close)" security,
-                            candlesSeries.Keys,
-                            candlesSeries.Values
-                        )
+                                    candlesSeries.[candle.OpenTime] <- candle.ClosePrice
+                                    // Process each candle in the ROC indicator, get result as decimal
+                                    indicatorSeries.[candle.OpenTime] <- roc.Process(candle).ToDecimal()
+                                )
 
-                        // draw ROC values on indicatorChart
-                        indicatorChart.Append(
-                            sprintf "%O (ROC)" security,
-                            indicatorSeries.Keys,
-                            indicatorSeries.Values
-                        )
+                            // draw close prices on candleChart
+                            candleChart.Append(
+                                sprintf "%O (close)" security,
+                                candlesSeries.Keys,
+                                candlesSeries.Values
+                            )
 
-                Task.CompletedTask
+                            // draw ROC values on indicatorChart
+                            indicatorChart.Append(
+                                sprintf "%O (ROC)" security,
+                                indicatorSeries.Keys,
+                                indicatorSeries.Values
+                            )
+            }

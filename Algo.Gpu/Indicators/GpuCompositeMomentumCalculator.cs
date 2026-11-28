@@ -58,22 +58,13 @@ public struct GpuCompositeMomentumParams(int shortRocLength, int longRocLength, 
 
 		if (indicator is CompositeMomentum composite)
 		{
-			Unsafe.AsRef(in this).ShortRocLength = GetLength(composite, "_roc1", ShortRocLength);
-			Unsafe.AsRef(in this).LongRocLength = GetLength(composite, "_roc2", LongRocLength);
-			Unsafe.AsRef(in this).RsiLength = GetLength(composite, "_rsi", RsiLength);
-			Unsafe.AsRef(in this).EmaFastLength = GetLength(composite, "_emaFast", EmaFastLength);
-			Unsafe.AsRef(in this).EmaSlowLength = GetLength(composite, "_emaSlow", EmaSlowLength);
+			Unsafe.AsRef(in this).ShortRocLength = composite.ShortRoc.Length;
+			Unsafe.AsRef(in this).LongRocLength = composite.LongRoc.Length;
+			Unsafe.AsRef(in this).RsiLength = composite.Rsi.Length;
+			Unsafe.AsRef(in this).EmaFastLength = composite.EmaFast.Length;
+			Unsafe.AsRef(in this).EmaSlowLength = composite.EmaSlow.Length;
 			Unsafe.AsRef(in this).SmaLength = composite.Sma.Length;
 		}
-	}
-
-	private static int GetLength(CompositeMomentum composite, string fieldName, int fallback)
-	{
-		var field = typeof(CompositeMomentum).GetField(fieldName, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-		if (field?.GetValue(composite) is LengthIndicator<decimal> indicator)
-			return indicator.Length;
-
-		return fallback;
 	}
 }
 
@@ -272,6 +263,8 @@ public class GpuCompositeMomentumCalculator : GpuIndicatorCalculatorBase<Composi
 		float smaSum = 0f;
 		var smaCount = 0;
 
+		byte prevFormed = 0;
+
 		for (var i = 0; i < len; i++)
 		{
 			var candleIndex = offset + i;
@@ -387,7 +380,7 @@ public class GpuCompositeMomentumCalculator : GpuIndicatorCalculatorBase<Composi
 
 			var compositeLine = float.NaN;
 			var smaValue = float.NaN;
-			byte formed = 0;
+			byte curFormed = 0;
 
 			if (roc1Ready && roc2Ready && rsiFormed && emaFastFormed && emaSlowFormed && !shortRoc.IsNaN() && !longRoc.IsNaN() && !rsiValue.IsNaN())
 			{
@@ -420,7 +413,7 @@ public class GpuCompositeMomentumCalculator : GpuIndicatorCalculatorBase<Composi
 					smaValue = smaSum / smaLen;
 
 					if (smaCount >= smaLen)
-						formed = 1;
+						curFormed = 1;
 				}
 			}
 
@@ -429,8 +422,10 @@ public class GpuCompositeMomentumCalculator : GpuIndicatorCalculatorBase<Composi
 				Time = candle.Time,
 				CompositeLine = compositeLine,
 				Sma = smaValue,
-				IsFormed = formed,
+				IsFormed = prevFormed,
 			};
+
+			prevFormed = curFormed;
 		}
 	}
 }

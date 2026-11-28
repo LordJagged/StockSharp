@@ -1,10 +1,12 @@
-namespace StockSharp.Tests;
+﻿namespace StockSharp.Tests;
+
+using StockSharp.Designer;
 
 [TestClass]
-public class StrategyParamTests
+public class StrategyParamTests : BaseTestClass
 {
 	private static void AssertInvalid(Action action)
-		=> Assert.ThrowsExactly<ArgumentOutOfRangeException>(action);
+		=> ThrowsExactly<ArgumentOutOfRangeException>(action);
 
 	// --- Helper methods --------------------------------------------------
 	private static void AssertGreaterThanZero<T>(T valid, T zero, T negative)
@@ -19,6 +21,7 @@ public class StrategyParamTests
 		where T : struct
 	{
 		var p = new StrategyParam<T?>("p").SetNullOrMoreZero();
+		p.Value = positive;
 		p.Value = null;
 		p.Value = positive;
 		AssertInvalid(() => p.Value = zero);
@@ -29,8 +32,9 @@ public class StrategyParamTests
 		where T : struct
 	{
 		var p = new StrategyParam<T?>("p").SetNullOrNotNegative();
-		p.Value = null;
 		p.Value = zero;
+		p.Value = positive;
+		p.Value = null;
 		p.Value = positive;
 		AssertInvalid(() => p.Value = negative);
 	}
@@ -82,6 +86,7 @@ public class StrategyParamTests
 		var u_neg = new Unit(-1m, UnitTypes.Absolute);
 		var pUnit = new StrategyParam<Unit>("u_null_gt0");
 		pUnit.SetNullOrMoreZero(); // expected future support
+		pUnit.Value = u_pos;
 		pUnit.Value = null;
 		pUnit.Value = u_pos;
 		AssertInvalid(() => pUnit.Value = u_zero);
@@ -104,8 +109,9 @@ public class StrategyParamTests
 		var u_neg = new Unit(-2m, UnitTypes.Absolute);
 		var pUnit = new StrategyParam<Unit>("u_null_ge0");
 		pUnit.SetNullOrNotNegative();
-		pUnit.Value = null;
 		pUnit.Value = u_zero;
+		pUnit.Value = u_pos;
+		pUnit.Value = null;
 		pUnit.Value = u_pos;
 		AssertInvalid(() => pUnit.Value = u_neg);
 	}
@@ -171,7 +177,7 @@ public class StrategyParamTests
 		p2.Value = 10;
 		p2.Value = 15;
 		AssertInvalid(() => p2.Value = 11);
-		p.Value = -5;
+		p2.Value = -5;
 		AssertInvalid(() => p2.Value = -11);
 	}
 
@@ -278,7 +284,7 @@ public class StrategyParamTests
 	public void Step_UnsupportedType()
 	{
 		var p = new StrategyParam<string>("p");
-		Assert.ThrowsExactly<NotSupportedException>(() => p.SetStep("x", "y"));
+		ThrowsExactly<NotSupportedException>(() => p.SetStep("x", "y"));
 	}
 
 	[TestMethod]
@@ -310,18 +316,19 @@ public class StrategyParamTests
 	public void Step_UnsupportedType_Bool()
 	{
 		var p = new StrategyParam<bool>("p", true);
-		Assert.ThrowsExactly<NotSupportedException>(() => p.SetStep(true, false));
+		ThrowsExactly<NotSupportedException>(() => p.SetStep(true, false));
 	}
 
 	[TestMethod]
-	public void Step_SaveLoad_NoStep()
+	public async Task Step_SaveLoad_NoStep()
 	{
 		var p = new StrategyParam<int>("p", 3);
 		var storage = new SettingsStorage();
-		p.Save(storage);
+		await p.SaveAsync(storage, CancellationToken);
 
 		var p2 = new StrategyParam<int>("p");
-		p2.Load(storage);
+		await p2.LoadAsync(storage, CancellationToken);
+		p2.Value.AssertEqual(3);
 		p2.Value = 7; // any value accepted (no step restriction)
 	}
 
@@ -345,7 +352,7 @@ public class StrategyParamTests
 	public void Required_String_SetStep_Unsupported()
 	{
 		var p = new StrategyParam<string>("p").SetRequired();
-		Assert.ThrowsExactly<NotSupportedException>(() => p.SetStep("a", "b"));
+		ThrowsExactly<NotSupportedException>(() => p.SetStep("a", "b"));
 	}
 
 	[TestMethod]
@@ -419,27 +426,29 @@ public class StrategyParamTests
 	}
 
 	[TestMethod]
-	public void Step_SaveLoad_Decimal()
+	public async Task Step_SaveLoad_Decimal()
 	{
 		var p = new StrategyParam<decimal>("p", 0.5m).SetStep(0.25m, 0.5m);
 		var storage = new SettingsStorage();
-		p.Save(storage);
+		await p.SaveAsync(storage, CancellationToken);
 		var p2 = new StrategyParam<decimal>("p").SetStep(0.25m, 0.5m);
-		p2.Load(storage);
+		await p2.LoadAsync(storage, CancellationToken);
+		p2.Value.AssertEqual(0.5m);
 		p2.Value = 1.0m;
 		AssertInvalid(() => p2.Value = 0.6m);
 	}
 
 	[TestMethod]
-	public void Step_SaveLoad_TimeSpan()
+	public async Task Step_SaveLoad_TimeSpan()
 	{
 		var baseTs = TimeSpan.FromMinutes(10);
 		var step = TimeSpan.FromMinutes(5);
 		var p = new StrategyParam<TimeSpan>("p", baseTs).SetStep(step, baseTs);
 		var storage = new SettingsStorage();
-		p.Save(storage);
+		await p.SaveAsync(storage, CancellationToken);
 		var p2 = new StrategyParam<TimeSpan>("p").SetStep(step, baseTs);
-		p2.Load(storage);
+		await p2.LoadAsync(storage, CancellationToken);
+		p2.Value.AssertEqual(baseTs);
 		p2.Value = TimeSpan.FromMinutes(20);
 		AssertInvalid(() => p2.Value = TimeSpan.FromMinutes(23));
 	}
@@ -462,7 +471,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var randomValue = (int)p.GetRandom();
+			var randomValue = (int)p.GetRandom(DefaultRandomProvider.Instance);
 			(randomValue >= 5 && randomValue <= 25).AssertEqual(true);
 			((randomValue - 5) % 5).AssertEqual(0); // Should respect step
 		}
@@ -477,7 +486,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var randomValue = (decimal)p.GetRandom();
+			var randomValue = (decimal)p.GetRandom(DefaultRandomProvider.Instance);
 			(randomValue >= 1.0m && randomValue <= 3.0m).AssertEqual(true);
 			((randomValue - 1.0m) % 0.5m).AssertEqual(0); // Should respect step
 		}
@@ -495,7 +504,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var randomValue = (bool)p.GetRandom();
+			var randomValue = (bool)p.GetRandom(DefaultRandomProvider.Instance);
 			if (randomValue) trueCount++;
 			else falseCount++;
 		}
@@ -514,7 +523,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 50; i++)
 		{
-			var randomValue = (TimeSpan)p.GetRandom();
+			var randomValue = (TimeSpan)p.GetRandom(DefaultRandomProvider.Instance);
 			(randomValue >= TimeSpan.FromMinutes(10)).AssertEqual(true);
 			(randomValue <= TimeSpan.FromMinutes(60)).AssertEqual(true);
 			((randomValue.TotalMinutes - 10) % 10).AssertEqual(0); // Should respect step
@@ -534,7 +543,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 50; i++)
 		{
-			var randomValue = (Unit)p.GetRandom();
+			var randomValue = (Unit)p.GetRandom(DefaultRandomProvider.Instance);
 			randomValue.Type.AssertEqual(UnitTypes.Percent);
 			(randomValue.Value >= 1.0m && randomValue.Value <= 5.0m).AssertEqual(true);
 			((randomValue.Value - 1.0m) % 0.5m).AssertEqual(0); // Should respect step
@@ -548,10 +557,10 @@ public class StrategyParamTests
 		var to = new Unit(5.0m, UnitTypes.Absolute); // Different type!
 
 		var p = new StrategyParam<Unit>("p", from)
-			.SetCanOptimize(true)
-			.SetOptimize(from, to, null);
+			.SetCanOptimize(true);
 
-		Assert.ThrowsExactly<ArgumentException>(() => p.GetRandom());
+		// SetOptimize throws when Unit types are mismatched due to comparison validation
+		ThrowsExactly<ArgumentOutOfRangeException>(() => p.SetOptimize(from, to, null));
 	}
 
 	[TestMethod]
@@ -561,7 +570,7 @@ public class StrategyParamTests
 			.SetCanOptimize(false)
 			.SetOptimize(5, 25, 5);
 
-		Assert.ThrowsExactly<InvalidOperationException>(() => p.GetRandom());
+		ThrowsExactly<InvalidOperationException>(() => p.GetRandom(DefaultRandomProvider.Instance));
 	}
 
 	[TestMethod]
@@ -571,7 +580,7 @@ public class StrategyParamTests
 			.SetCanOptimize(true);
 		// OptimizeFrom and OptimizeTo not set
 
-		Assert.ThrowsExactly<InvalidOperationException>(() => p.GetRandom());
+		ThrowsExactly<InvalidOperationException>(() => p.GetRandom(DefaultRandomProvider.Instance));
 	}
 
 	[TestMethod]
@@ -593,7 +602,7 @@ public class StrategyParamTests
 		{
 			if (param.CanOptimize && param.OptimizeFrom != null && param.OptimizeTo != null)
 			{
-				param.Value = param.GetRandom();
+				param.Value = param.GetRandom(DefaultRandomProvider.Instance);
 			}
 		}
 
@@ -612,10 +621,11 @@ public class StrategyParamTests
 		var p = new StrategyParam<int>("p", 0)
 			.SetCanOptimize(true)
 			.SetOptimize(5, 25, 1);
+		((IStrategyParam)p).OptimizeStep = null;
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (int)p.GetRandom();
+			var v = (int)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= 5 && v <= 25).AssertEqual(true);
 		}
 	}
@@ -629,7 +639,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (long)p.GetRandom();
+			var v = (long)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= 100 && v <= 1000).AssertEqual(true);
 			((v - 100) % 50).AssertEqual(0);
 		}
@@ -641,10 +651,11 @@ public class StrategyParamTests
 		var p = new StrategyParam<decimal>("p", 0m)
 			.SetCanOptimize(true)
 			.SetOptimize(1.0m, 2.0m, 0.1m);
+		((IStrategyParam)p).OptimizeStep = null;
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (decimal)p.GetRandom();
+			var v = (decimal)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= 1.0m && v <= 2.0m).AssertEqual(true);
 		}
 	}
@@ -658,10 +669,10 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (double)p.GetRandom();
+			var v = (double)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= 0.5 && v <= 3.0).AssertEqual(true);
 			var steps = (v - 0.5) / 0.25;
-			(Math.Abs(steps - Math.Round(steps)) <= 1e-6).AssertTrue();
+			((steps - steps.Round()).Abs() <= 1e-6).AssertTrue();
 		}
 	}
 
@@ -674,10 +685,10 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (float)p.GetRandom();
+			var v = (float)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= 1.0f && v <= 2.0f).AssertEqual(true);
 			var steps = (v - 1.0f) / 0.5f;
-			(Math.Abs(steps - MathF.Round(steps)) <= 1e-5f).AssertTrue();
+			((steps - MathF.Round(steps)).Abs() <= 1e-5f).AssertTrue();
 		}
 	}
 
@@ -687,10 +698,11 @@ public class StrategyParamTests
 		var p = new StrategyParam<TimeSpan>("p", TimeSpan.Zero)
 			.SetCanOptimize(true)
 			.SetOptimize(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1));
+		((IStrategyParam)p).OptimizeStep = null;
 
 		for (int i = 0; i < 50; i++)
 		{
-			var v = (TimeSpan)p.GetRandom();
+			var v = (TimeSpan)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= TimeSpan.FromMinutes(1) && v <= TimeSpan.FromMinutes(5)).AssertEqual(true);
 		}
 	}
@@ -707,7 +719,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 50; i++)
 		{
-			var v = (Unit)p.GetRandom();
+			var v = (Unit)p.GetRandom(DefaultRandomProvider.Instance);
 			v.Type.AssertEqual(UnitTypes.Absolute);
 			(v.Value >= 1.0m && v.Value <= 3.0m).AssertEqual(true);
 		}
@@ -722,7 +734,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 10; i++)
 		{
-			var v = (int)p.GetRandom();
+			var v = (int)p.GetRandom(DefaultRandomProvider.Instance);
 			v.AssertEqual(20);
 		}
 	}
@@ -736,7 +748,7 @@ public class StrategyParamTests
 
 		for (int i = 0; i < 100; i++)
 		{
-			var v = (int)p.GetRandom();
+			var v = (int)p.GetRandom(DefaultRandomProvider.Instance);
 			(v >= -10 && v <= 10).AssertEqual(true);
 			((v - (-10)) % 5).AssertEqual(0);
 		}
@@ -796,6 +808,105 @@ public class StrategyParamTests
 		{
 			CultureInfo.CurrentCulture = prev;
 			CultureInfo.CurrentUICulture = prevUi;
+		}
+	}
+
+	[TestMethod]
+	public async Task Clone_PreservesSecurityAndPortfolio()
+	{
+		var security = new Security { Id = "AAPL@NASDAQ", PriceStep = 0.01m };
+		var portfolio = Portfolio.CreateSimulator();
+
+		var original = new SmaStrategy
+		{
+			Security = security,
+			Portfolio = portfolio,
+			Volume = 1,
+			CandleType = TimeSpan.FromMinutes(5).TimeFrame(),
+			Long = 80,
+			Short = 30,
+		};
+
+		var clone = (SmaStrategy)await original.CloneAsync(CancellationToken);
+
+		AreEqual(security.Id, clone.Security?.Id, "Security must survive Clone");
+		AreEqual(portfolio.Name, clone.Portfolio?.Name, "Portfolio must survive Clone");
+		AreEqual(80, clone.Long, "Long param must survive Clone");
+		AreEqual(30, clone.Short, "Short param must survive Clone");
+	}
+
+	private static Security AddKnownSecurity()
+	{
+		var security = new Security { Id = $"{Guid.NewGuid():N}@TEST", PriceStep = 0.5m };
+		((CollectionSecurityProvider)ServicesRegistry.SecurityProvider).Add(security);
+		return security;
+	}
+
+	[TestMethod]
+	public async Task LoadAsync_ResolvesSecurityThroughProvider()
+	{
+		var security = AddKnownSecurity();
+
+		var source = new StrategyParam<Security>("sec", security);
+		var restored = new StrategyParam<Security>("sec");
+
+		await restored.LoadAsync(await source.SaveAsync(CancellationToken), CancellationToken);
+
+		AreSame(security, restored.Value);
+	}
+
+	[TestMethod]
+	public async Task StrategyLoadAsync_ResolvesSecurityAndRunsLoadOverride()
+	{
+		var security = AddKnownSecurity();
+
+		var source = new PersistedStrategy { Security = security, Extra = "kept" };
+		var restored = new PersistedStrategy();
+
+		await restored.LoadAsync(await source.SaveAsync(CancellationToken), CancellationToken);
+
+		AreSame(security, restored.Security);
+		AreEqual("kept", restored.Extra);
+	}
+
+	[TestMethod]
+	public async Task Clone_KeepsSecurityParameterWithoutLookingItUp()
+	{
+		var other = new Security { Id = $"{Guid.NewGuid():N}@UNKNOWN" };
+
+		var source = new PersistedStrategy { Other = other };
+		var clone = (PersistedStrategy)await source.CloneAsync(CancellationToken);
+
+		AreSame(other, clone.Other);
+	}
+
+	private class PersistedStrategy : Strategy
+	{
+		private readonly StrategyParam<Security> _other;
+
+		public PersistedStrategy()
+		{
+			_other = Param<Security>(nameof(Other));
+		}
+
+		public Security Other
+		{
+			get => _other.Value;
+			set => _other.Value = value;
+		}
+
+		public string Extra { get; set; }
+
+		public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
+		{
+			await base.LoadAsync(storage, cancellationToken);
+			Extra = storage.GetValue<string>(nameof(Extra));
+		}
+
+		public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
+		{
+			await base.SaveAsync(storage, cancellationToken);
+			storage.Set(nameof(Extra), Extra);
 		}
 	}
 

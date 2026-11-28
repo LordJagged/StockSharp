@@ -19,14 +19,15 @@ public class InMemoryPortfolioMessageAdapterProvider : IPortfolioMessageAdapterP
 	{
 	}
 
-	private readonly CachedSynchronizedDictionary<string, Guid> _adapters = new(StringComparer.InvariantCultureIgnoreCase);
+	private readonly CachedSynchronizedDictionary<string, Guid> _adapters = new(StringComparer.OrdinalIgnoreCase);
 
 	/// <inheritdoc />
 	public IEnumerable<KeyValuePair<string, Guid>> Adapters => _adapters.CachedPairs;
 
 	/// <inheritdoc />
-	public void Init()
+	public virtual ValueTask InitAsync(CancellationToken cancellationToken)
 	{
+		return default;
 	}
 
 	/// <inheritdoc />
@@ -47,7 +48,7 @@ public class InMemoryPortfolioMessageAdapterProvider : IPortfolioMessageAdapterP
 		if (adapterId == default)
 			throw new ArgumentNullException(nameof(adapterId));
 
-		lock (_adapters.SyncRoot)
+		using (_adapters.EnterScope())
 		{
 			var prev = TryGetAdapter(key);
 
@@ -83,18 +84,35 @@ public class CsvPortfolioMessageAdapterProvider : IPortfolioMessageAdapterProvid
 	private readonly InMemoryPortfolioMessageAdapterProvider _inMemory = new();
 
 	private readonly string _fileName;
+	private readonly ChannelExecutor _executor;
+	private readonly IFileSystem _fileSystem;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="CsvPortfolioMessageAdapterProvider"/>.
 	/// </summary>
 	/// <param name="fileName">File name.</param>
-	public CsvPortfolioMessageAdapterProvider(string fileName)
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	[Obsolete("Use IFileSystem overload.")]
+	public CsvPortfolioMessageAdapterProvider(string fileName, ChannelExecutor executor)
+		: this(Paths.FileSystem, fileName, executor)
 	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="CsvPortfolioMessageAdapterProvider"/>.
+	/// </summary>
+	/// <param name="fileSystem"><see cref="IFileSystem"/></param>
+	/// <param name="fileName">File name.</param>
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	public CsvPortfolioMessageAdapterProvider(IFileSystem fileSystem, string fileName, ChannelExecutor executor)
+	{
+		_fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+
 		if (fileName.IsEmpty())
 			throw new ArgumentNullException(nameof(fileName));
 
 		_fileName = fileName;
-		_delayAction = new DelayAction(ex => ex.LogError());
+		_executor = executor ?? throw new ArgumentNullException(nameof(executor));
 
 		_inMemory.Changed += InMemoryOnChanged;
 	}
@@ -104,27 +122,16 @@ public class CsvPortfolioMessageAdapterProvider : IPortfolioMessageAdapterProvid
 		Changed?.Invoke(key, adapterId, changeType);
 	}
 
-	private DelayAction _delayAction;
-
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	public DelayAction DelayAction
-	{
-		get => _delayAction;
-		set => _delayAction = value ?? throw new ArgumentNullException(nameof(value));
-	}
-
 	/// <inheritdoc />
 	public IEnumerable<KeyValuePair<string, Guid>> Adapters => _inMemory.Adapters;
 
 	/// <inheritdoc />
-	public void Init()
+	public async ValueTask InitAsync(CancellationToken cancellationToken)
 	{
-		_inMemory.Init();
+		await _inMemory.InitAsync(cancellationToken);
 
-		if (File.Exists(_fileName))
-			Load();
+		if (_fileSystem.FileExists(_fileName))
+			await LoadAsync(cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -155,15 +162,13 @@ public class CsvPortfolioMessageAdapterProvider : IPortfolioMessageAdapterProvid
 		return true;
 	}
 
-	private void Load()
+	private async ValueTask LoadAsync(CancellationToken cancellationToken)
 	{
-		using var stream = new FileStream(_fileName, FileMode.Open, FileAccess.Read);
+		using var reader = _fileSystem.OpenRead(_fileName).CreateCsvReader(Encoding.UTF8, false);
 
-		var reader = stream.CreateCsvReader(Encoding.UTF8);
+		await reader.NextLineAsync(cancellationToken);
 
-		reader.NextLine();
-
-		while (reader.NextLine())
+		while (await reader.NextLineAsync(cancellationToken))
 		{
 			var portfolioName = reader.ReadString();
 			var adapterId = reader.ReadString().To<Guid>();
@@ -174,30 +179,44 @@ public class CsvPortfolioMessageAdapterProvider : IPortfolioMessageAdapterProvid
 
 	private void Save(bool overwrite, IEnumerable<KeyValuePair<string, Guid>> adapters)
 	{
-		DelayAction.DefaultGroup.Add(() =>
+		var arr = adapters.ToArray();
+
+		_executor.Add(async t =>
 		{
-			var appendHeader = overwrite || !File.Exists(_fileName) || new FileInfo(_fileName).Length == 0;
+			var appendHeader = overwrite || !_fileSystem.FileExists(_fileName) || _fileSystem.GetFileLength(_fileName) == 0;
+
+			if (arr.Length == 0)
+			{
+				if (appendHeader)
+					_fileSystem.DeleteFile(_fileName);
+
+				return;
+			}
+
 			var mode = overwrite ? FileMode.Create : FileMode.Append;
 
-			using var writer = new TransactionFileStream(_fileName, mode).CreateCsvWriter();
+			using var stream = new TransactionFileStream(_fileSystem, _fileName, mode);
+			using var writer = stream.CreateCsvWriter();
 
 			if (appendHeader)
 			{
-				writer.WriteRow(
+				await writer.WriteRowAsync(
 				[
 					"Portfolio",
 					"Adapter",
-				]);
+				], t);
 			}
 
-			foreach (var pair in adapters)
+			foreach (var pair in arr)
 			{
-				writer.WriteRow(
+				await writer.WriteRowAsync(
 				[
 					pair.Key,
 					pair.Value.To<string>(),
-				]);
+				], t);
 			}
+
+			await writer.CommitAsync(t);
 		});
 	}
 }

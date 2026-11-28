@@ -18,7 +18,8 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 
 		private readonly VariableDiagramElement _element = element ?? throw new ArgumentNullException(nameof(element));
 		private string _securityId;
-		private bool _newSecuritiesSubscribed;
+		private ISecurityProvider _subscribedSecProvider;
+		private Action<IEnumerable<Security>> _newSecuritiesHandler;
 		private bool _suspendPropertyChanged;
 		private bool _hasValue;
 
@@ -93,7 +94,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 			Value = value;
 		}
 
-		public void Load(SettingsStorage storage)
+		public async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 		{
 			try
 			{
@@ -102,7 +103,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 				}
 				else if (Type == typeof(Security))
 				{
-					LoadSecurity(storage.GetValue<string>(_valueKey));
+					await LoadSecurityAsync(storage.GetValue<string>(_valueKey), cancellationToken);
 				}
 				else if (Type == typeof(Portfolio))
 				{
@@ -119,7 +120,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 					var value = storage.TryGetValue(_valueKey);
 
 					Value = value is SettingsStorage settingsStorage
-						? settingsStorage.LoadEntire<IPersistable>()
+						? await settingsStorage.LoadEntireAsync<object>(cancellationToken)
 						: value;
 				}
 			}
@@ -133,7 +134,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 			}
 		}
 
-		public void Save(SettingsStorage storage)
+		public async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 		{
 			switch (Value)
 			{
@@ -148,8 +149,8 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 				case Portfolio pf:
 					storage.SetValue(_valueKey, pf.Name);
 					break;
-				case IPersistable persistable:
-					storage.SetValue(_valueKey, persistable.SaveEntire(false));
+				case { } persistable when persistable.GetType().IsPersistable():
+					storage.SetValue(_valueKey, await persistable.SaveEntireAsync(false, cancellationToken));
 					break;
 				default:
 					storage.SetValue(_valueKey, Value);
@@ -157,8 +158,10 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 			}
 		}
 
-		private void LoadSecurity(string id)
+		private async ValueTask LoadSecurityAsync(string id, CancellationToken cancellationToken)
 		{
+			UnsubscribeFromSecurities();
+
 			if (id.IsEmpty())
 			{
 				SetValueSuspended(null);
@@ -169,7 +172,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 
 			var secProvider = ServicesRegistry.SecurityProvider;
 			var exchangeInfoProvider = ServicesRegistry.ExchangeInfoProvider;
-			var security = secProvider.LookupById(_securityId);
+			var security = await secProvider.LookupByIdAsync(_securityId.ToSecurityId(), cancellationToken);
 
 			if (security != null)
 			{
@@ -187,10 +190,7 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 
 			SetValueSuspended(tempSecurity);
 
-			if (_newSecuritiesSubscribed)
-				return;
-
-			void NewSecurities(IEnumerable<Security> securities)
+			_newSecuritiesHandler = securities =>
 			{
 				var sec = securities.FirstOrDefault(s => s.Id.EqualsIgnoreCase(_securityId));
 
@@ -198,13 +198,21 @@ public class VariableDiagramElement : TypedDiagramElement<VariableDiagramElement
 					return;
 
 				SetValueSuspended(sec);
-				secProvider.Added -= NewSecurities;
-				_newSecuritiesSubscribed = false;
+				UnsubscribeFromSecurities();
+			};
+
+			_subscribedSecProvider = secProvider;
+			secProvider.Added += _newSecuritiesHandler;
+		}
+
+		private void UnsubscribeFromSecurities()
+		{
+			if (_subscribedSecProvider != null && _newSecuritiesHandler != null)
+			{
+				_subscribedSecProvider.Added -= _newSecuritiesHandler;
+				_subscribedSecProvider = null;
+				_newSecuritiesHandler = null;
 			}
-
-			secProvider.Added += NewSecurities;
-
-			_newSecuritiesSubscribed = true;
 		}
 
 		private void LoadPortfolio(string name)

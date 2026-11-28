@@ -4,51 +4,20 @@ namespace StockSharp.Algo;
 /// Message adapter that tracks multiple lookups requests and put them into single queue.
 /// </summary>
 /// <remarks>
-/// Initializes a new instance of the <see cref="LookupTrackingMessageAdapter"/>.
+/// Initializes a new instance of the <see cref="LookupTrackingMessageAdapter"/> with explicit state.
 /// </remarks>
 /// <param name="innerAdapter">Inner message adapter.</param>
-public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapterWrapper(innerAdapter)
+/// <param name="state">State storage.</param>
+public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter, ILookupTrackingManagerState state) : MessageAdapterWrapper(innerAdapter)
 {
-	private class LookupInfo(ISubscriptionMessage subscription, TimeSpan left)
-	{
-		private readonly TimeSpan _initLeft = left;
-		private TimeSpan _left = left;
-
-		public ISubscriptionMessage Subscription { get; } = subscription ?? throw new ArgumentNullException(nameof(subscription));
-
-		public bool ProcessTime(TimeSpan diff)
-		{
-			try
-			{
-				if (diff <= TimeSpan.Zero)
-					return false;
-
-				var left = _left - diff;
-
-				if (left <= TimeSpan.Zero)
-					return true;
-
-				_left = left;
-				return false;
-			}
-			catch (OverflowException ex)
-			{
-				throw new InvalidOperationException($"Left='{_left}' Diff='{diff}'", ex);
-			}
-		}
-
-		public void IncreaseTimeOut()
-		{
-			_left = _initLeft;
-		}
-	}
-
-	private readonly CachedSynchronizedDictionary<long, LookupInfo> _lookups = [];
-	private readonly Dictionary<MessageTypes, Dictionary<long, ISubscriptionMessage>> _queue = [];
-	private DateTime _prevTime;
+	private readonly ILookupTrackingManagerState _state = state ?? throw new ArgumentNullException(nameof(state));
+	private readonly Lock _timeoutSync = new();
+	private readonly Dictionary<long, (CancellationTokenSource source, TimeSpan timeout)> _timeoutSources = [];
+	private readonly Dictionary<long, (int count, TimeSpan timeout)> _processingTimeouts = [];
 	private static readonly TimeSpan _defaultTimeOut = TimeSpan.FromSeconds(10);
 
 	private TimeSpan? _timeOut;
+	private bool _isDisposed;
 
 	/// <summary>
 	/// Securities and portfolios lookup timeout.
@@ -63,17 +32,16 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 	}
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
 			case MessageTypes.Reset:
 			{
-				lock (_lookups.SyncRoot)
+				using (_timeoutSync.EnterScope())
 				{
-					_prevTime = default;
-					_lookups.Clear();
-					_queue.Clear();
+					_state.Clear();
+					CancelAllTimeouts();
 				}
 
 				break;
@@ -81,12 +49,12 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 
 			default:
 				if (message is ISubscriptionMessage subscrMsg && !ProcessLookupMessage(subscrMsg))
-					return true;
+					return default;
 
 				break;
 		}
 
-		return base.OnSendInMessage(message);
+		return base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	private bool ProcessLookupMessage(ISubscriptionMessage message)
@@ -103,28 +71,26 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 		{
 			if (message.IsSubscribe)
 			{
-				lock (_lookups.SyncRoot)
+				if (InnerAdapter.EnqueueSubscriptions)
 				{
-					if (InnerAdapter.EnqueueSubscriptions)
+					if (_state.TryEnqueue(message.Type, transId, message.TypedClone()))
 					{
-						var queue = _queue.SafeAdd(message.Type);
+						isEnqueue = true;
+						return false;
+					}
+				}
 
-						// not prev queued lookup
-						if (queue.TryAdd2(transId, message.TypedClone()))
-						{
-							if (queue.Count > 1)
-							{
-								isEnqueue = true;
-								return false;
-							}
-						}
+				if (this.IsResultMessageNotSupported(message.Type) && TimeOut > TimeSpan.Zero)
+				{
+					var timeout = TimeOut;
+
+					using (_timeoutSync.EnterScope())
+					{
+						_state.AddLookup(transId, message.TypedClone(), timeout);
+						RestartTimeout(transId, timeout);
 					}
 
-					if (this.IsResultMessageNotSupported(message.Type) && TimeOut > TimeSpan.Zero)
-					{
-						_lookups.Add(transId, new LookupInfo(message.TypedClone(), TimeOut));
-						isStarted = true;
-					}
+					isStarted = true;
 				}
 			}
 
@@ -141,66 +107,93 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		base.OnInnerAdapterNewOutMessage(message);
-
-		Message TryInitNextLookup(MessageTypes type, long removingId)
-		{
-			if (!_queue.TryGetValue(type, out var queue) || !queue.Remove(removingId))
-				return null;
-
-			if (queue.Count == 0)
-			{
-				_queue.Remove(type);
-				return null;
-			}
-
-			return (Message)queue.First().Value;
-		}
-
 		long[] ignoreIds = null;
+		List<long> pausedTimeoutIds = null;
 		Message nextLookup = null;
 
-		if (message is IOriginalTransactionIdMessage originIdMsg)
+		if (message is IOriginalTransactionIdMessage originIdMsg &&
+			(originIdMsg is SubscriptionFinishedMessage ||
+			 originIdMsg is SubscriptionOnlineMessage ||
+			 originIdMsg is SubscriptionResponseMessage resp && !resp.IsOk()))
 		{
-			if (originIdMsg is SubscriptionFinishedMessage ||
-			    originIdMsg is SubscriptionOnlineMessage ||
-			    originIdMsg is SubscriptionResponseMessage resp && !resp.IsOk())
+			var id = originIdMsg.OriginalTransactionId;
+
+			using (_timeoutSync.EnterScope())
 			{
-				var id = originIdMsg.OriginalTransactionId;
+				CancelTimeout(id);
 
-				lock (_lookups.SyncRoot)
+				if (_state.TryGetAndRemoveLookup(id, out var info))
 				{
-					if (_lookups.TryGetAndRemove(id, out var info))
-					{
-						LogInfo("Lookup response {0}.", id);
+					LogInfo("Lookup response {0}.", id);
+					nextLookup = _state.TryDequeueNext(info.Type, info.TransactionId);
+				}
+				else
+				{
+					nextLookup = _state.TryDequeueFromAnyType(id);
+				}
+			}
+		}
+		else if (message is ISubscriptionIdMessage subscrMsg)
+		{
+			ignoreIds = subscrMsg.GetSubscriptionIds();
 
-						nextLookup = TryInitNextLookup(info.Subscription.Type, info.Subscription.TransactionId);
-					}
-					else
-					{
-						foreach (var type in _queue.Keys.ToArray())
-						{
-							nextLookup = TryInitNextLookup(type, id);
+			using (_timeoutSync.EnterScope())
+			{
+				_state.IncreaseTimeOut(ignoreIds);
 
-							if (nextLookup != null)
-								break;
-						}
+				foreach (var id in ignoreIds.Distinct())
+				{
+					if (PauseTimeout(id))
+					{
+						pausedTimeoutIds ??= [];
+						pausedTimeoutIds.Add(id);
 					}
 				}
 			}
-			else if (message is ISubscriptionIdMessage subscrMsg)
-			{
-				ignoreIds = subscrMsg.GetSubscriptionIds();
+		}
 
-				lock (_lookups.SyncRoot)
+		List<(ISubscriptionMessage subscription, Message nextInQueue)> timedOut = null;
+
+		if (message.LocalTime != default)
+		{
+			using (_timeoutSync.EnterScope())
+			{
+				if (_state.PreviousTime == default)
 				{
-					foreach (var id in ignoreIds)
-					{
-						if (_lookups.TryGetValue(id, out var info))
-							info.IncreaseTimeOut();
-					}
+					_state.PreviousTime = message.LocalTime;
+				}
+				else if (message.LocalTime > _state.PreviousTime)
+				{
+					var diff = message.LocalTime - _state.PreviousTime;
+					_state.PreviousTime = message.LocalTime;
+
+					var timeoutIgnoreIds = ignoreIds;
+
+					if (_processingTimeouts.Count > 0)
+						timeoutIgnoreIds = [.. (timeoutIgnoreIds ?? []).Concat(_processingTimeouts.Keys).Distinct()];
+
+					timedOut = [.. _state.ProcessTimeouts(diff, timeoutIgnoreIds)];
+
+					foreach (var (subscription, _) in timedOut)
+						CancelTimeout(subscription.TransactionId);
+				}
+			}
+		}
+
+		try
+		{
+			await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
+		}
+		finally
+		{
+			if (pausedTimeoutIds != null)
+			{
+				using (_timeoutSync.EnterScope())
+				{
+					foreach (var id in pausedTimeoutIds)
+						ResumeTimeout(id);
 				}
 			}
 		}
@@ -208,47 +201,25 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 		if (nextLookup != null)
 		{
 			nextLookup.LoopBack(this);
-			base.OnInnerAdapterNewOutMessage(nextLookup);
+			await base.OnInnerAdapterNewOutMessageAsync(nextLookup, cancellationToken);
 		}
-
-		if (message.LocalTime == default)
-			return;
 
 		List<Message> nextLookups = null;
 
-		if(_prevTime == default)
+		if (timedOut != null)
 		{
-			_prevTime = message.LocalTime;
-		}
-		else if (message.LocalTime > _prevTime)
-		{
-			var diff = message.LocalTime - _prevTime;
-			_prevTime = message.LocalTime;
-
-			foreach (var pair in _lookups.CachedPairs)
+			foreach (var (subscription, nextInQueue) in timedOut)
 			{
-				var info = pair.Value;
-				var transId = info.Subscription.TransactionId;
+				var transId = subscription.TransactionId;
 
-				if (ignoreIds != null && ignoreIds.Contains(transId))
-					continue;
-
-				if (!info.ProcessTime(diff))
-					continue;
-
-				_lookups.Remove(transId);
 				LogInfo("Lookup timeout {0}.", transId);
 
-				base.OnInnerAdapterNewOutMessage(info.Subscription.CreateResult());
+				await base.OnInnerAdapterNewOutMessageAsync(subscription.CreateResult(), cancellationToken);
 
-				nextLookups ??= [];
-
-				lock (_lookups.SyncRoot)
+				if (nextInQueue != null)
 				{
-					var next = TryInitNextLookup(info.Subscription.Type, info.Subscription.TransactionId);
-
-					if (next != null)
-						nextLookups.Add(next);
+					nextLookups ??= [];
+					nextLookups.Add(nextInQueue);
 				}
 			}
 		}
@@ -258,17 +229,151 @@ public class LookupTrackingMessageAdapter(IMessageAdapter innerAdapter) : Messag
 			foreach (var lookup in nextLookups)
 			{
 				lookup.LoopBack(this);
-				base.OnInnerAdapterNewOutMessage(lookup);
+				await base.OnInnerAdapterNewOutMessageAsync(lookup, cancellationToken);
 			}
 		}
+	}
+
+	private void RestartTimeout(long transactionId, TimeSpan timeout)
+	{
+		CancelTimeout(transactionId);
+
+		if (_isDisposed)
+			return;
+
+		var source = new CancellationTokenSource();
+		_timeoutSources.Add(transactionId, (source, timeout));
+		_ = WaitForTimeoutAsync(transactionId, timeout, source);
+	}
+
+	private bool PauseTimeout(long transactionId)
+	{
+		if (_processingTimeouts.TryGetValue(transactionId, out var processing))
+		{
+			_processingTimeouts[transactionId] = (processing.count + 1, processing.timeout);
+			return true;
+		}
+
+		if (!_timeoutSources.TryGetValue(transactionId, out var registration))
+			return false;
+
+		CancelArmedTimeout(transactionId);
+		_processingTimeouts.Add(transactionId, (1, registration.timeout));
+		return true;
+	}
+
+	private void ResumeTimeout(long transactionId)
+	{
+		if (!_processingTimeouts.TryGetValue(transactionId, out var processing))
+			return;
+
+		if (processing.count > 1)
+		{
+			_processingTimeouts[transactionId] = (processing.count - 1, processing.timeout);
+			return;
+		}
+
+		_processingTimeouts.Remove(transactionId);
+		RestartTimeout(transactionId, processing.timeout);
+	}
+
+	private async Task WaitForTimeoutAsync(long transactionId, TimeSpan timeout, CancellationTokenSource source)
+	{
+		try
+		{
+			await Task.Delay(timeout, source.Token);
+		}
+		catch (OperationCanceledException)
+		{
+			return;
+		}
+
+		ISubscriptionMessage subscription;
+		Message nextLookup;
+
+		using (_timeoutSync.EnterScope())
+		{
+			if (!_timeoutSources.TryGetValue(transactionId, out var current) || !ReferenceEquals(current.source, source))
+				return;
+
+			_timeoutSources.Remove(transactionId);
+			source.Dispose();
+
+			if (!_state.TryGetAndRemoveLookup(transactionId, out subscription))
+				return;
+
+			nextLookup = _state.TryDequeueNext(subscription.Type, subscription.TransactionId);
+		}
+
+		try
+		{
+			LogInfo("Lookup timeout {0}.", transactionId);
+			await base.OnInnerAdapterNewOutMessageAsync(subscription.CreateResult(), default);
+
+			if (nextLookup != null)
+			{
+				nextLookup.LoopBack(this);
+				await base.OnInnerAdapterNewOutMessageAsync(nextLookup, default);
+			}
+		}
+		catch (Exception ex)
+		{
+			this.AddErrorLog(ex);
+		}
+	}
+
+	private void CancelTimeout(long transactionId)
+	{
+		_processingTimeouts.Remove(transactionId);
+		CancelArmedTimeout(transactionId);
+	}
+
+	private void CancelArmedTimeout(long transactionId)
+	{
+		if (!_timeoutSources.Remove(transactionId, out var registration))
+			return;
+
+		try { registration.source.Cancel(); }
+		catch (ObjectDisposedException) { }
+
+		registration.source.Dispose();
+	}
+
+	private void CancelAllTimeouts()
+	{
+		foreach (var (source, _) in _timeoutSources.Values)
+		{
+			try { source.Cancel(); }
+			catch (ObjectDisposedException) { }
+
+			source.Dispose();
+		}
+
+		_timeoutSources.Clear();
+		_processingTimeouts.Clear();
+	}
+
+	/// <inheritdoc />
+	public override void Dispose()
+	{
+		using (_timeoutSync.EnterScope())
+		{
+			if (_isDisposed)
+				return;
+
+			_isDisposed = true;
+			_state.Clear();
+			CancelAllTimeouts();
+		}
+
+		base.Dispose();
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="LookupTrackingMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
-	{
-		return new LookupTrackingMessageAdapter(InnerAdapter.TypedClone()) { _timeOut = _timeOut };
-	}
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
+		=> new LookupTrackingMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), _state.GetType().CreateInstance<ILookupTrackingManagerState>()) { _timeOut = _timeOut };
 }

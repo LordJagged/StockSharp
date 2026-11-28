@@ -28,7 +28,7 @@ class PositionStorage(IEntityRegistry entityRegistry) : IPositionStorage
 
 	IEnumerable<Portfolio> IPortfolioProvider.Portfolios => _entityRegistry.Portfolios.Cache;
 
-	SyncObject IPositionStorage.SyncRoot => _entityRegistry.Portfolios.SyncRoot;
+	Lock.Scope IPositionStorage.EnterScope() => _entityRegistry.Portfolios.EnterScope();
 
 	event Action<Portfolio> IPortfolioProvider.NewPortfolio
 	{

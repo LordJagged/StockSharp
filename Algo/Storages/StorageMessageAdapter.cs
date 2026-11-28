@@ -8,56 +8,98 @@ namespace StockSharp.Algo.Storages;
 /// </remarks>
 /// <param name="innerAdapter">The adapter, to which messages will be directed.</param>
 /// <param name="storageProcessor">Storage processor.</param>
-public class StorageMessageAdapter(IMessageAdapter innerAdapter, StorageProcessor storageProcessor) : MessageAdapterWrapper(innerAdapter)
+public class StorageMessageAdapter(IMessageAdapter innerAdapter, IStorageProcessor storageProcessor) : MessageAdapterWrapper(innerAdapter)
 {
-	private readonly StorageProcessor _storageProcessor = storageProcessor ?? throw new ArgumentNullException(nameof(storageProcessor));
+	private readonly IStorageProcessor _storageProcessor = storageProcessor ?? throw new ArgumentNullException(nameof(storageProcessor));
 
 	/// <inheritdoc />
-	public override IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId, DateTime? from, DateTime? to)
+	public override IAsyncEnumerable<DataType> GetSupportedMarketDataTypesAsync(SecurityId securityId, DateTime? from, DateTime? to)
 	{
-		var dataTypes = base.GetSupportedMarketDataTypes(securityId, from, to);
+		var dataTypes = base.GetSupportedMarketDataTypesAsync(securityId, from, to);
 
 		var settings = _storageProcessor.Settings;
 
 		var drive = settings.Drive ?? settings.StorageRegistry.DefaultDrive;
 
 		if (drive != null)
-			dataTypes = dataTypes.Concat(drive.GetAvailableDataTypes(default, settings.Format).Where(dt => dt.IsMarketData)).Distinct();
+			dataTypes = dataTypes.Concat(drive.GetAvailableDataTypesAsync(default, settings.Format).Where(dt => dt.IsMarketData)).Distinct();
 
 		return dataTypes;
 	}
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
 			case MessageTypes.Reset:
 				_storageProcessor.Reset();
-				return base.OnSendInMessage(message);
+				await base.OnSendInMessageAsync(message, cancellationToken);
+				return;
 
 			case MessageTypes.MarketData:
-				message = _storageProcessor.ProcessMarketData((MarketDataMessage)message, RaiseStorageMessage);
-				return message == null || base.OnSendInMessage(message);
+			{
+				MarketDataMessage forwardMessage = null;
+
+				await foreach (var outMsg in _storageProcessor.ProcessMarketData((MarketDataMessage)message, cancellationToken).WithEnforcedCancellation(cancellationToken))
+				{
+					if (outMsg is MarketDataMessage md)
+						forwardMessage = md;
+					else
+						await RaiseStorageMessage(outMsg, cancellationToken);
+				}
+
+				if (forwardMessage != null)
+				{
+					try
+					{
+						await base.OnSendInMessageAsync(forwardMessage, cancellationToken);
+					}
+					catch (Exception ex)
+					{
+						if (forwardMessage.IsSubscribe)
+						{
+							_storageProcessor.ProcessSubscriptionResult(new SubscriptionResponseMessage
+							{
+								OriginalTransactionId = forwardMessage.TransactionId,
+								Error = ex,
+							});
+						}
+
+						throw;
+					}
+				}
+
+				return;
+			}
 
 			default:
-				return base.OnSendInMessage(message);
+				await base.OnSendInMessageAsync(message, cancellationToken);
+				return;
 		}
 	}
 
-	private void RaiseStorageMessage(Message message)
+	private ValueTask RaiseStorageMessage(Message message, CancellationToken cancellationToken)
 	{
 		message.TryInitLocalTime(this);
 
-		RaiseNewOutMessage(message);
+		return RaiseNewOutMessageAsync(message, cancellationToken);
+	}
+
+	/// <inheritdoc />
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
+	{
+		_storageProcessor.ProcessSubscriptionResult(message);
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="StorageMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new StorageMessageAdapter(InnerAdapter.TypedClone(), _storageProcessor);
+		return new StorageMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), _storageProcessor);
 	}
 }

@@ -12,12 +12,14 @@ public enum ExecutionTypes
 	/// Tick trade.
 	/// </summary>
 	[EnumMember]
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.TickKey)]
 	Tick,
 
 	/// <summary>
 	/// Transaction.
 	/// </summary>
 	[EnumMember]
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.TransactionKey)]
 	Transaction,
 
 	/// <summary>
@@ -25,12 +27,14 @@ public enum ExecutionTypes
 	/// </summary>
 	[EnumMember]
 	[Obsolete]
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.ObsoleteKey)]
 	Obsolete,
 
 	/// <summary>
 	/// Order log.
 	/// </summary>
 	[EnumMember]
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.OrderLogKey)]
 	OrderLog,
 }
 
@@ -41,8 +45,8 @@ public enum ExecutionTypes
 [DataContract]
 public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 	ITransactionIdMessage, IServerTimeMessage, ISecurityIdMessage, ISeqNumMessage,
-	IPortfolioNameMessage, IErrorMessage, IStrategyIdMessage, IGeneratedMessage,
-	IOrderMessage, ITickTradeMessage, IOrderLogMessage, ISystemMessage
+	IPortfolioNameMessage, IClientCodeMessage, IBrokerCodeMessage, IErrorMessage, IStrategyIdMessage, IGeneratedMessage,
+	IOrderMessage, ITickTradeMessage, IOrderLogMessage, ISystemMessage, IOwnerMessage
 {
 	OrderStates? IOrderMessage.State => OrderState;
 	decimal? IOrderMessage.Balance => Balance;
@@ -169,7 +173,7 @@ public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 	/// <summary>
 	/// Is the message contains trade info.
 	/// </summary>
-	public bool HasTradeInfo => TradePrice is not null || TradeId is not null || TradeVolume is not null || !TradeStringId.IsEmpty();
+	public bool HasTradeInfo => TradePrice is not null || TradeId is not null || TradeVolume is not null || !TradeStringId.IsEmptyOrWhiteSpace();
 
 	/// <summary>
 	/// Order price.
@@ -221,13 +225,22 @@ public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 	/// <summary>
 	/// Order side (buy or sell).
 	/// </summary>
+	/// <remarks>
+	/// <see langword="null"/> means the message states no side - not <see cref="Sides.Buy"/>. A side
+	/// is required wherever the message is the only source of truth for an order: a registration, an
+	/// order log entry, or the first report of an order the receiver has not seen. It is absent from
+	/// reports that merely update an order the receiver already identifies by
+	/// <see cref="BaseSubscriptionIdMessage{TMessage}.OriginalTransactionId"/>. For the initiator of a trade see
+	/// <see cref="OriginSide"/>.
+	/// </remarks>
 	[DataMember]
+	//[Nullable]
 	[Display(
 		ResourceType = typeof(LocalizedStrings),
 		Name = LocalizedStrings.DirectionKey,
 		Description = LocalizedStrings.OrderSideDescKey,
 		GroupName = LocalizedStrings.GeneralKey)]
-	public Sides Side { get; set; }
+	public Sides? Side { get; set; }
 
 	/// <summary>
 	/// Order contracts balance.
@@ -556,6 +569,12 @@ public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 	public decimal? AveragePrice { get; set; }
 
 	/// <summary>
+	/// Market price at the moment of order registration (best opposite-side price).
+	/// </summary>
+	[DataMember]
+	public decimal? MarketPrice { get; set; }
+
+	/// <summary>
 	/// Yield.
 	/// </summary>
 	[DataMember]
@@ -666,8 +685,17 @@ public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 		if (OrderSellId != null)
 			str += $",sell (id)={OrderSellId.Value}";
 
+		if (MarketPrice != null)
+			str += $",MktPrice={MarketPrice.Value}";
+
 		return str;
 	}
+
+	/// <inheritdoc />
+	public long OwnerUserId { get; set; }
+
+	/// <inheritdoc />
+	public long OwnerPortfolioId { get; set; }
 
 	/// <inheritdoc />
 	public override void CopyTo(ExecutionMessage destination)
@@ -738,5 +766,8 @@ public class ExecutionMessage : BaseSubscriptionIdMessage<ExecutionMessage>,
 		destination.Leverage = Leverage;
 		destination.OrderBuyId = OrderBuyId;
 		destination.OrderSellId = OrderSellId;
+		destination.MarketPrice = MarketPrice;
+		destination.OwnerUserId = OwnerUserId;
+		destination.OwnerPortfolioId = OwnerPortfolioId;
 	}
 }

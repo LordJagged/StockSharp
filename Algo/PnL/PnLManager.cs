@@ -52,7 +52,7 @@ public class PnLManager : IPnLManager
 	/// <inheritdoc />
 	public void Reset()
 	{
-		lock (_managersByPf.SyncRoot)
+		using (_managersByPf.EnterScope())
 		{
 			RealizedPnL = default;
 
@@ -75,7 +75,8 @@ public class PnLManager : IPnLManager
 
 		l1Msg = l1Msg.TypedClone();
 
-		_secLevel1[l1Msg.SecurityId] = l1Msg;
+		using (_managersByPf.EnterScope())
+			_secLevel1[l1Msg.SecurityId] = l1Msg;
 
 		foreach (var manager in _managersByPf.CachedValues)
 			manager.UpdateSecurity(l1Msg);
@@ -89,7 +90,7 @@ public class PnLManager : IPnLManager
 		PortfolioPnLManager createManager(string pfName)
 			=> new(pfName, secId =>
 			{
-				lock (_managersByPf.SyncRoot)
+				using (_managersByPf.EnterScope())
 					return _secLevel1.TryGetValue(secId);
 			});
 
@@ -105,10 +106,41 @@ public class PnLManager : IPnLManager
 			{
 				var regMsg = (OrderRegisterMessage)message;
 
-				lock (_managersByPf.SyncRoot)
+				using (_managersByPf.EnterScope())
 				{
 					var manager = _managersByPf.SafeAdd(regMsg.PortfolioName, createManager);
-					_managersByTransId.Add(regMsg.TransactionId, manager);
+
+					if (_managersByTransId.TryGetValue(regMsg.TransactionId, out var existingManager))
+					{
+						if (!ReferenceEquals(existingManager, manager))
+							throw new InvalidOperationException("The transaction identifier is already associated with another portfolio.");
+					}
+					else
+						_managersByTransId.Add(regMsg.TransactionId, manager);
+				}
+
+				return null;
+			}
+
+			case MessageTypes.OrderReplace:
+			{
+				var replaceMsg = (OrderReplaceMessage)message;
+
+				using (_managersByPf.EnterScope())
+				{
+					if (!_managersByTransId.TryGetValue(replaceMsg.OriginalTransactionId, out var manager))
+						manager = _managersByPf.SafeAdd(replaceMsg.PortfolioName, createManager);
+					else if (!replaceMsg.PortfolioName.IsEmpty()
+						&& !string.Equals(manager.PortfolioName, replaceMsg.PortfolioName, StringComparison.InvariantCultureIgnoreCase))
+						throw new InvalidOperationException("The replacement order is associated with another portfolio.");
+
+					if (_managersByTransId.TryGetValue(replaceMsg.TransactionId, out var existingManager))
+					{
+						if (!ReferenceEquals(existingManager, manager))
+							throw new InvalidOperationException("The transaction identifier is already associated with another portfolio.");
+					}
+					else
+						_managersByTransId.Add(replaceMsg.TransactionId, manager);
 				}
 
 				return null;
@@ -128,7 +160,7 @@ public class PnLManager : IPnLManager
 
 					if (execMsg.HasOrderInfo())
 					{
-						lock (_managersByPf.SyncRoot)
+						using (_managersByPf.EnterScope())
 						{
 							if (!_managersByTransId.TryGetValue(transId, out manager))
 							{
@@ -152,7 +184,7 @@ public class PnLManager : IPnLManager
 
 					if (execMsg.HasTradeInfo())
 					{
-						lock (_managersByPf.SyncRoot)
+						using (_managersByPf.EnterScope())
 						{
 							if (manager == null && !_managersByTransId.TryGetValue(transId, out manager))
 								return null;
@@ -228,25 +260,41 @@ public class PnLManager : IPnLManager
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Storage.</param>
-	public void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		UseCandles = storage.GetValue(nameof(UseCandles), UseCandles);
 		UseLevel1 = storage.GetValue(nameof(UseLevel1), UseLevel1);
 		UseOrderBook = storage.GetValue(nameof(UseOrderBook), UseOrderBook);
 		UseOrderLog = storage.GetValue(nameof(UseOrderLog), UseOrderLog);
 		UseTick = storage.GetValue(nameof(UseTick), UseTick);
+
+		return Task.CompletedTask;
 	}
 
 	/// <summary>
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Storage.</param>
-	public void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		storage.Set(nameof(UseCandles), UseCandles);
 		storage.Set(nameof(UseLevel1), UseLevel1);
 		storage.Set(nameof(UseOrderBook), UseOrderBook);
 		storage.Set(nameof(UseOrderLog), UseOrderLog);
 		storage.Set(nameof(UseTick), UseTick);
+
+		return Task.CompletedTask;
+	}
+
+	/// <inheritdoc />
+	public async ValueTask<IPnLManager> CloneAsync(CancellationToken cancellationToken)
+	{
+		var clone = new PnLManager();
+		await clone.LoadAsync(await this.SaveAsync(cancellationToken), cancellationToken);
+		return clone;
 	}
 }

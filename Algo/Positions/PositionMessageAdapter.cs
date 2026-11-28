@@ -5,7 +5,7 @@ namespace StockSharp.Algo.Positions;
 /// </summary>
 public class PositionMessageAdapter : MessageAdapterWrapper
 {
-	private readonly SyncObject _sync = new();
+	private readonly Lock _sync = new();
 	private readonly IPositionManager _positionManager;
 
 	private readonly CachedSynchronizedSet<long> _subscriptions = [];
@@ -33,7 +33,7 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 		=> InnerAdapter.NotSupportedResultMessages.Concat([MessageTypes.PortfolioLookup]).Distinct();
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -41,7 +41,7 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 			{
 				_subscriptions.Clear();
 
-				lock (_sync)
+				using (_sync.EnterScope())
 					_positionManager.ProcessMessage(message);
 
 				break;
@@ -57,11 +57,12 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 						LogDebug("Subscription {0} added.", lookupMsg.TransactionId);
 						_subscriptions.Add(lookupMsg.TransactionId);
 
-						lock (_sync)
+						using (_sync.EnterScope())
 							_positionManager.ProcessMessage(message);
 					}
 
-					RaiseNewOutMessage(lookupMsg.CreateResult());
+					await RaiseNewOutMessageAsync(lookupMsg.CreateResponse(), cancellationToken);
+					await RaiseNewOutMessageAsync(lookupMsg.CreateResult(), cancellationToken);
 				}
 				else
 				{
@@ -69,30 +70,30 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 					{
 						LogDebug("Subscription {0} removed.", lookupMsg.OriginalTransactionId);
 
-						lock (_sync)
+						using (_sync.EnterScope())
 							_positionManager.ProcessMessage(message);
 					}
 
-					RaiseNewOutMessage(lookupMsg.CreateResponse());
+					await RaiseNewOutMessageAsync(lookupMsg.CreateResponse(), cancellationToken);
 				}
 
-				return true;
+				return;
 			}
 
 			default:
 			{
-				lock (_sync)
+				using (_sync.EnterScope())
 					_positionManager.ProcessMessage(message);
 
 				break;
 			}
 		}
-		
-		return base.OnSendInMessage(message);
+
+		await base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		PositionChangeMessage change = null;
 
@@ -101,7 +102,7 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 			not MessageTypes.Connect and
 			not MessageTypes.Disconnect)
 		{
-			lock (_sync)
+			using (_sync.EnterScope())
 				change = _positionManager.ProcessMessage(message);
 		}
 
@@ -109,15 +110,17 @@ public class PositionMessageAdapter : MessageAdapterWrapper
 		{
 			change.SetSubscriptionIds(_subscriptions.Cache);
 
-			base.OnInnerAdapterNewOutMessage(change);
+			await base.OnInnerAdapterNewOutMessageAsync(change, cancellationToken);
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="PositionMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone() => new PositionMessageAdapter(InnerAdapter.TypedClone(), _positionManager.Clone());
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
+		=> new PositionMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), await _positionManager.CloneAsync(cancellationToken));
 }

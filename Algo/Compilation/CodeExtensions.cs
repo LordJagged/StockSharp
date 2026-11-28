@@ -35,7 +35,12 @@ public static class CodeExtensions
 			"System.ComponentModel.Annotations",
 			"System.Collections",
 			"System.Drawing.Primitives",
-
+			"System.Runtime.InteropServices",
+#if NET10_0_OR_GREATER
+			"System.Linq.AsyncEnumerable",
+#else
+			"Ecng.Linq",
+#endif
 			"Ecng.Common",
 			"Ecng.Collections",
 			"Ecng.ComponentModel",
@@ -44,14 +49,18 @@ public static class CodeExtensions
 			"Ecng.Reflection",
 			"Ecng.Drawing",
 			"Ecng.Logging",
+			"Ecng.IO",
 
 			"StockSharp.Algo",
+			"StockSharp.Algo.Indicators",
+			"StockSharp.Algo.Strategies",
 			"StockSharp.Messages",
 			"StockSharp.BusinessEntities",
 			"StockSharp.Localization",
 			"StockSharp.Diagram.Core",
 			"StockSharp.Charting.Interfaces",
 			"StockSharp.Alerts.Interfaces",
+			"StockSharp.Reporting",
 		]);
 
 	/// <summary>
@@ -61,6 +70,7 @@ public static class CodeExtensions
 		=> CreateAssemblyReferences(
 		[
 			"FSharp.Core",
+			"FSharp.Control.TaskSeq",
 			"System.Runtime.Numerics",
 			"System.Numerics",
 			"System.Net.Requests",

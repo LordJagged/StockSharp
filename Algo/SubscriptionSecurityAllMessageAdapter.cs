@@ -1,4 +1,4 @@
-﻿namespace StockSharp.Algo;
+namespace StockSharp.Algo;
 
 /// <summary>
 /// Security ALL subscription counter adapter.
@@ -9,53 +9,37 @@
 /// <param name="innerAdapter">Inner message adapter.</param>
 public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapterWrapper(innerAdapter)
 {
-	private abstract class BaseSubscription(MarketDataMessage origin)
+	private class ParentSubscription(MarketDataMessage origin)
 	{
 		public MarketDataMessage Origin { get; } = origin ?? throw new ArgumentNullException(nameof(origin));
-	}
-
-	private class ChildSubscription(SubscriptionSecurityAllMessageAdapter.ParentSubscription parent, MarketDataMessage origin) : BaseSubscription(origin)
-	{
-		public ParentSubscription Parent { get; } = parent ?? throw new ArgumentNullException(nameof(parent));
-		public SubscriptionStates State { get; set; } = SubscriptionStates.Stopped;
-		public List<ISubscriptionIdMessage> Suspended { get; } = [];
-		public CachedSynchronizedDictionary<long, MarketDataMessage> Subscribers { get; } = [];
-	}
-
-	private class ParentSubscription(MarketDataMessage origin) : BaseSubscription(origin)
-	{
 		public CachedSynchronizedPairSet<long, MarketDataMessage> Alls = [];
 		public SynchronizedDictionary<SecurityId, CachedSynchronizedSet<long>> NonAlls = [];
-		public Dictionary<SecurityId, ChildSubscription> Child { get; } = [];
+		public SynchronizedDictionary<SecurityId, Message> Snapshots = [];
 	}
 
-	private readonly SyncObject _sync = new();
+	private readonly AsyncLock _sync = new();
 
-	private readonly Dictionary<long, RefPair<long, SubscriptionStates>> _pendingLoopbacks = [];
 	private readonly Dictionary<long, ParentSubscription> _parents = [];
 	private readonly Dictionary<long, ParentSubscription> _unsubscribes = [];
-	private readonly Dictionary<long, Tuple<ParentSubscription, MarketDataMessage>> _requests = [];
-	private readonly List<ChildSubscription> _toFlush = [];
+	private readonly Dictionary<long, (ParentSubscription parent, MarketDataMessage request)> _requests = [];
 
-	private void ClearState()
+	private async ValueTask ClearState(CancellationToken cancellationToken)
 	{
-		lock (_sync)
+		using (await _sync.LockAsync(cancellationToken))
 		{
-			_pendingLoopbacks.Clear();
 			_parents.Clear();
 			_unsubscribes.Clear();
 			_requests.Clear();
-			_toFlush.Clear();
 		}
 	}
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
 			case MessageTypes.Reset:
-				ClearState();
+				await ClearState(cancellationToken);
 				break;
 
 			case MessageTypes.MarketData:
@@ -65,106 +49,95 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 				if (mdMsg.IsSubscribe)
 				{
 					var transId = mdMsg.TransactionId;
+					Message outMsg = null;
 
-					lock (_sync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						if (_pendingLoopbacks.TryGetAndRemove(transId, out var tuple))
+						if (!IsSecurityRequired(mdMsg.DataType2) || mdMsg.SecurityId == default)
 						{
-							if (tuple.Second != SubscriptionStates.Stopped)
+							mdMsg = mdMsg.TypedClone();
+
+							var parent = _parents.FirstOrDefault(p => p.Value.Origin.DataType2 == mdMsg.DataType2).Value;
+
+							void AddSubscription()
 							{
-								if (tuple.Second == SubscriptionStates.Finished)
+								if (mdMsg.SecurityId == default)
 								{
-									RaiseNewOutMessage(new SubscriptionFinishedMessage
-									{
-										OriginalTransactionId = transId,
-									});
+									// first ALL is initiator
+									parent.Alls.Add(transId, mdMsg);
 								}
 								else
 								{
-									RaiseNewOutMessage(new SubscriptionResponseMessage
-									{
-										OriginalTransactionId = transId,
-										Error = new InvalidOperationException(LocalizedStrings.SubscriptionInvalidState.Put(transId, tuple.Second)),
-									});
+									parent.NonAlls.SafeAdd(mdMsg.SecurityId).Add(transId);
 								}
 
-								return true;
+								_requests.Add(transId, (parent, mdMsg));
 							}
 
-							var parent = _parents[tuple.First];
-							var child = parent.Child[mdMsg.SecurityId];
-							child.State = SubscriptionStates.Online;
-
-							if (child.Suspended.Count > 0)
-								_toFlush.Add(child);
-
-							LogDebug("New ALL map (active): {0}/{1} TrId={2}", child.Origin.SecurityId, child.Origin.DataType2, mdMsg.TransactionId);
-							
-							_requests.Add(transId, Tuple.Create(parent, mdMsg.TypedClone()));
-
-							// for child subscriptions make online (or finished) immediatelly
-							RaiseNewOutMessage(mdMsg.CreateResponse());
-							//RaiseNewOutMessage(mdMsg.CreateResult());
-							return true;
-						}
-						else
-						{
-							if (!IsSecurityRequired(mdMsg.DataType2) || mdMsg.SecurityId == default)
+							if (parent == null)
 							{
-								mdMsg = mdMsg.TypedClone();
-								
-								var parent = _parents.FirstOrDefault(p => p.Value.Origin.DataType2 == mdMsg.DataType2).Value;
+								parent = new ParentSubscription(mdMsg);
+								_parents.Add(transId, parent);
 
-								void AddSubscription()
+								AddSubscription();
+
+								if (mdMsg.DataType2 != DataType.News)
 								{
-									if (mdMsg.SecurityId == default)
-									{
-										// first ALL is initiator
-										parent.Alls.Add(transId, mdMsg);
-									}
-									else
-									{
-										parent.NonAlls.SafeAdd(mdMsg.SecurityId).Add(transId);
-									}
-
-									_requests.Add(transId, Tuple.Create(parent, mdMsg));
+									mdMsg = mdMsg.TypedClone();
+									// do not specify security cause adapter doesn't require it
+									Extensions.AllSecurity.CopyEx(mdMsg, false);
+									message = mdMsg;
 								}
 
-								if (parent == null)
-								{
-									parent = new ParentSubscription(mdMsg);
-									_parents.Add(transId, parent);
+								LogInfo("Sec ALL {0} subscribing.", transId);
+							}
+							else
+							{
+								AddSubscription();
 
-									AddSubscription();
-
-									if (mdMsg.DataType2 != DataType.News)
-									{
-										mdMsg = mdMsg.TypedClone();
-										// do not specify security cause adapter doesn't require it
-										Extensions.AllSecurity.CopyEx(mdMsg, false);
-										message = mdMsg;
-									}
-
-									LogInfo("Sec ALL {0} subscribing.", transId);
-								}
-								else
-								{
-									AddSubscription();
-
-									// for child subscriptions make online (or finished) immediatelly
-									RaiseNewOutMessage(mdMsg.CreateResponse());
-									//RaiseNewOutMessage(mdMsg.CreateResult());
-									return true;
-								}
+								// for child subscriptions make online (or finished) immediatelly
+								outMsg = mdMsg.CreateResponse();
 							}
 						}
+					}
+
+					if (outMsg != null)
+					{
+						Message snapshot = null;
+
+						using (await _sync.LockAsync(cancellationToken))
+						{
+							if (mdMsg.SecurityId != default)
+							{
+								var parent2 = _parents.FirstOrDefault(p => p.Value.Origin.DataType2 == mdMsg.DataType2).Value;
+								parent2?.Snapshots.TryGetValue(mdMsg.SecurityId, out snapshot);
+							}
+						}
+
+						await RaiseNewOutMessageAsync(outMsg, cancellationToken);
+						await RaiseNewOutMessageAsync(new SubscriptionOnlineMessage { OriginalTransactionId = mdMsg.TransactionId }, cancellationToken);
+
+						if (snapshot != null)
+						{
+							snapshot = snapshot.TypedClone();
+
+							if (snapshot is ISubscriptionIdMessage subscrIdMsg)
+							{
+								subscrIdMsg.OriginalTransactionId = mdMsg.TransactionId;
+								subscrIdMsg.SetSubscriptionIds(subscriptionId: mdMsg.TransactionId);
+							}
+
+							await RaiseNewOutMessageAsync(snapshot, cancellationToken);
+						}
+
+						return;
 					}
 				}
 				else
 				{
 					var originId = mdMsg.OriginalTransactionId;
 
-					lock (_sync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
 						var found = false;
 
@@ -173,8 +146,8 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 
 						//LogDebug("Sec ALL child {0} unsubscribe.", originId);
 
-						var parent = tuple.Item1;
-						var request = tuple.Item2;
+						var parent = tuple.parent;
+						var request = tuple.request;
 						var secId = request.SecurityId;
 						var transId = request.TransactionId;
 
@@ -187,41 +160,28 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 
 							found = true;
 						}
-						else
-						{
-							if (parent.Child.TryGetValue(secId, out var child))
-							{
-								if (child.Subscribers.Remove(transId))
-								{
-									found = true;
-
-									if (child.Subscribers.Count == 0)
-										parent.Child.Remove(secId);
-								}
-							}
-						}
 
 						if (found)
 						{
-							if (parent.Alls.Count == 0 && parent.NonAlls.Count == 0 && parent.Child.Count == 0)
+							if (parent.Alls.Count == 0 && parent.NonAlls.Count == 0)
 							{
 								// last unsubscribe is not initial subscription
 								if (parent.Origin.TransactionId != originId)
 								{
 									mdMsg = mdMsg.TypedClone();
 									mdMsg.OriginalTransactionId = parent.Origin.TransactionId;
-										
+
 									message = mdMsg;
 								}
 
 								_unsubscribes.Add(mdMsg.TransactionId, parent);
-									
+
 								break;
 							}
 						}
 
-						RaiseNewOutMessage(mdMsg.CreateResponse(found ? null : new InvalidOperationException(LocalizedStrings.SubscriptionNonExist.Put(originId))));
-						return true;
+						await RaiseNewOutMessageAsync(mdMsg.CreateResponse(found ? null : new InvalidOperationException(LocalizedStrings.SubscriptionNonExist.Put(originId))), cancellationToken);
+						return;
 					}
 				}
 
@@ -229,14 +189,12 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 			}
 		}
 
-		return base.OnSendInMessage(message);
+		await base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		List<Message> extra = null;
-
 		switch (message.Type)
 		{
 			case MessageTypes.Disconnect:
@@ -245,7 +203,7 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 				if (message is ConnectionRestoredMessage restoredMsg && !restoredMsg.IsResetState)
 					break;
 
-				ClearState();
+				await ClearState(cancellationToken);
 				break;
 			}
 			case MessageTypes.SubscriptionResponse:
@@ -255,28 +213,13 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 
 				if (!responseMsg.IsOk())
 				{
-					lock (_sync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						if (_parents.TryGetAndRemove(originId, out var parent))
+						if (_parents.TryGetAndRemove(originId, out _))
 						{
-							LogError("Sec ALL {0} error.", parent.Origin.TransactionId);
-						
-							extra = [];
-
-							foreach (var child in parent.Child.Values)
-							{
-								var childId = child.Origin.TransactionId;
-
-								if (_pendingLoopbacks.TryGetValue(childId, out var tuple) && tuple.Second == SubscriptionStates.Stopped)
-								{
-									// loopback subscription not yet come, so will reply later
-									tuple.Second = SubscriptionStates.Error;
-								}
-								else
-									extra.Add(new SubscriptionResponseMessage { OriginalTransactionId = childId, Error = responseMsg.Error });
-							}
+							LogError("Sec ALL {0} error.", originId);
 						}
-						else if (_unsubscribes.TryGetAndRemove(originId, out parent))
+						else if (_unsubscribes.TryGetAndRemove(originId, out var parent))
 						{
 							LogError("Sec ALL {0} unsubscribe error.", parent.Origin.TransactionId);
 							_parents.Remove(parent.Origin.TransactionId);
@@ -298,156 +241,99 @@ public class SubscriptionSecurityAllMessageAdapter(IMessageAdapter innerAdapter)
 			{
 				var finishMsg = (SubscriptionFinishedMessage)message;
 
-				lock (_sync)
-				{
-					if (_parents.TryGetAndRemove(finishMsg.OriginalTransactionId, out var parent))
-					{
-						extra = [];
-
-						foreach (var child in parent.Child.Values)
-						{
-							var childId = child.Origin.TransactionId;
-
-							if (_pendingLoopbacks.TryGetValue(childId, out var tuple) && tuple.Second == SubscriptionStates.Stopped)
-							{
-								// loopback subscription not yet come, so will reply later
-								tuple.Second = SubscriptionStates.Finished;
-							}
-							else
-								extra.Add(new SubscriptionFinishedMessage { OriginalTransactionId = childId });
-						}
-					}
-				}
+				using (await _sync.LockAsync(cancellationToken))
+					_parents.Remove(finishMsg.OriginalTransactionId);
 
 				break;
 			}
 			default:
 			{
-				var allMsg = CheckSubscription(ref message);
+				if (_parents.Count > 0 && message is ISubscriptionIdMessage subscrMsg and ISecurityIdMessage secIdMsg)
+				{
+					var drop = false;
 
-				if (allMsg != null)
-					base.OnInnerAdapterNewOutMessage(allMsg);
-				
+					using (await _sync.LockAsync(cancellationToken))
+					{
+						foreach (var parentId in subscrMsg.GetSubscriptionIds())
+						{
+							if (_parents.TryGetValue(parentId, out var parent))
+							{
+								// cache latest snapshot per security for late subscribers
+								if (secIdMsg.SecurityId != default && message is IServerTimeMessage)
+								{
+									if (CanOpenLateSubscriber(message))
+										parent.Snapshots[secIdMsg.SecurityId] = message.TypedClone();
+									else
+										parent.Snapshots.Remove(secIdMsg.SecurityId);
+								}
+
+								if (!ApplySubscriptionIds(subscrMsg, parent, secIdMsg.SecurityId))
+									drop = true;
+
+								break;
+							}
+						}
+					}
+
+					// no subscribers for this security — drop the message
+					if (drop)
+						return;
+				}
+
 				break;
 			}
 		}
 
-		if (message != null)
-			base.OnInnerAdapterNewOutMessage(message);
-
-		if (extra != null)
-		{
-			foreach (var m in extra)
-				base.OnInnerAdapterNewOutMessage(m);
-		}
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
-	private void ApplySubscriptionIds(ISubscriptionIdMessage subscrMsg, ParentSubscription parent, long[] newIds)
+	/// <summary>
+	/// A subscriber that arrives after the ALL subscription is already running is opened with the last
+	/// message cached for its security, so that message has to state where the market is. A trade is an
+	/// event that already happened, and a book increment is a difference against a book the subscriber
+	/// has never seen - an increment also makes whatever was cached before it stale.
+	/// </summary>
+	private static bool CanOpenLateSubscriber(Message message)
+		=> message switch
+		{
+			ExecutionMessage => false,
+			QuoteChangeMessage book => book.State is null or QuoteChangeStates.SnapshotComplete,
+			_ => true,
+		};
+
+	private static bool ApplySubscriptionIds(ISubscriptionIdMessage subscrMsg, ParentSubscription parent, SecurityId secId)
 	{
 		var ids = subscrMsg.GetSubscriptionIds();
 		var initialId = parent.Origin.TransactionId;
-		newIds = newIds.Concat(parent.Alls.CachedKeys);
+		long[] newIds = parent.Alls.CachedKeys;
 
-		if (subscrMsg is ISecurityIdMessage secIdMsg && parent.NonAlls.TryGetValue(secIdMsg.SecurityId, out var set))
-		{
+		if (parent.NonAlls.TryGetValue(secId, out var set))
 			newIds = newIds.Concat(set.Cache);
-		}
 
-		if (ids.Length == 1 && ids[0] == initialId)
+		if (newIds.Length == 0)
+		{
+			// no ALL subscribers and no per-security subscribers for this secId
+			var otherIds = ids.Where(id => id != initialId).ToArray();
+			if (otherIds.Length == 0)
+				return false;
+
+			subscrMsg.SetSubscriptionIds(otherIds);
+		}
+		else if (ids.Length == 1 && ids[0] == initialId)
 			subscrMsg.SetSubscriptionIds(newIds);
 		else
 			subscrMsg.SetSubscriptionIds([.. ids.Where(id => id != initialId), .. newIds]);
-	}
 
-	private void ApplySubscriptionIds(ISubscriptionIdMessage subscrMsg, ChildSubscription child)
-	{
-		ApplySubscriptionIds(subscrMsg, child.Parent, child.Subscribers.CachedKeys);
-	}
-
-	private SubscriptionSecurityAllMessage CheckSubscription(ref Message message)
-	{
-		lock (_sync)
-		{
-			if (_toFlush.Count > 0)
-			{
-				var childs = _toFlush.CopyAndClear();
-				
-				foreach (var child in childs)
-				{
-					LogDebug("ALL flush: {0}/{1}, cnt={2}", child.Origin.SecurityId, child.Origin.DataType2, child.Suspended.Count);
-
-					foreach (var msg in child.Suspended.CopyAndClear())
-					{
-						ApplySubscriptionIds(msg, child);
-						RaiseNewOutMessage((Message)msg);
-					}
-				}
-			}
-
-			if (_parents.Count == 0)
-				return null;
-
-			if (message is ISubscriptionIdMessage subscrMsg and ISecurityIdMessage secIdMsg)
-			{
-				foreach (var parentId in subscrMsg.GetSubscriptionIds())
-				{
-					if (_parents.TryGetValue(parentId, out var parent))
-					{
-						// parent subscription has security id (not null)
-						if (parent.Origin.SecurityId == secIdMsg.SecurityId)
-						{
-							ApplySubscriptionIds(subscrMsg, parent, [parent.Origin.TransactionId]);
-							return null;
-						}
-
-						SubscriptionSecurityAllMessage allMsg = null;
-
-						if (!parent.Child.TryGetValue(secIdMsg.SecurityId, out var child))
-						{
-							allMsg = new SubscriptionSecurityAllMessage();
-
-							parent.Origin.CopyTo(allMsg);
-
-							allMsg.ParentTransactionId = parentId;
-							allMsg.TransactionId = TransactionIdGenerator.GetNextId();
-							allMsg.SecurityId = secIdMsg.SecurityId;
-
-							child = new ChildSubscription(parent, allMsg.TypedClone());
-							child.Subscribers.Add(allMsg.TransactionId, child.Origin);
-
-							parent.Child.Add(secIdMsg.SecurityId, child);
-
-							allMsg.LoopBack(this, MessageBackModes.Chain);
-							_pendingLoopbacks.Add(allMsg.TransactionId, RefTuple.Create(parentId, SubscriptionStates.Stopped));
-
-							LogDebug("New ALL map: {0}/{1} TrId={2}-{3}", child.Origin.SecurityId, child.Origin.DataType2, allMsg.ParentTransactionId, allMsg.TransactionId);
-						}
-
-						if (!child.State.IsActive())
-						{
-							child.Suspended.Add(subscrMsg);
-							message = null;
-
-							LogDebug("ALL suspended: {0}/{1}, cnt={2}", child.Origin.SecurityId, child.Origin.DataType2, child.Suspended.Count);
-						}
-						else
-							ApplySubscriptionIds(subscrMsg, child);
-
-						return allMsg;
-					}
-				}
-			}
-		}
-
-		return null;
+		return true;
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="SubscriptionSecurityAllMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new SubscriptionSecurityAllMessageAdapter(InnerAdapter.TypedClone());
+		return new SubscriptionSecurityAllMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 	}
 }

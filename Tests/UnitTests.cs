@@ -1,9 +1,14 @@
 namespace StockSharp.Tests;
 
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+
+using StockSharp.Algo.Risk;
+using StockSharp.Diagram;
 using StockSharp.Messages;
 
 [TestClass]
-public class UnitTests
+public class UnitTests : BaseTestClass
 {
 	[TestMethod]
 	public void Parse()
@@ -26,21 +31,23 @@ public class UnitTests
 			u.AssertEqual(new Unit(v, UnitTypes.Percent));
 			u.ToString().AssertEqual(v + "%");
 
+#pragma warning disable CS0618
 			u = (v + "л").ToUnit();
 			u.AssertEqual(new Unit(v, UnitTypes.Limit));
 			u.ToString().AssertEqual(v + "l");
 			(v + "л").ToUnit().AssertEqual((v + "l").ToUnit());
 			(v + "л").ToUnit().AssertEqual((v + "Л").ToUnit());
 			(v + "l").ToUnit().AssertEqual((v + "L").ToUnit());
+#pragma warning restore CS0618
 
 			//u = v + "%";
 			//u.AssertEqual(new Unit(v, UnitTypes.Percent));
 			//u.ToString().AssertEqual(v + "%");
 
 			u = (v + "ш").ToUnit(false);
-#pragma warning disable CS0618 // Type or member is obsolete
+#pragma warning disable CS0618
 			u.AssertEqual(new Unit(v, UnitTypes.Step)/*.SetSecurity(security)*/);
-#pragma warning restore CS0618 // Type or member is obsolete
+#pragma warning restore CS0618
 			u.ToString().AssertEqual(v + "s");
 			(v + "ш").ToUnit(false).AssertEqual((v + "s").ToUnit(false));
 			(v + "ш").ToUnit(false).AssertEqual((v + "Ш").ToUnit(false));
@@ -65,8 +72,10 @@ public class UnitTests
 		for (var i = 0; i < 1000; i++)
 		{
 			var v = RandomGen.GetInt(-1000, 1000);
+#pragma warning disable CS0612, CS0618 // Type or member is obsolete
 			var u = v.Points(security);
 			u.AssertEqual(new Unit(v * security.StepPrice.Value, UnitTypes.Absolute));
+#pragma warning restore CS0612, CS0618 // Type or member is obsolete
 			((double)u).AssertEqual(v * 2);
 
 			u = v.Pips(security);
@@ -78,13 +87,13 @@ public class UnitTests
 	[TestMethod]
 	public void InvalidCast()
 	{
-		Assert.ThrowsExactly<InvalidOperationException>(() => ((double)3.Percents()).AssertEqual(0));
+		ThrowsExactly<InvalidOperationException>(() => ((double)3.Percents()).AssertEqual(0));
 	}
 
 	[TestMethod]
 	public void InvalidParse2()
 	{
-		Assert.ThrowsExactly<ArgumentException>(() => "10н".ToUnit());
+		ThrowsExactly<ArgumentException>(() => "10н".ToUnit());
 	}
 
 	[TestMethod]
@@ -115,6 +124,111 @@ public class UnitTests
 		(10.Percents() == 10).AssertFalse();
 	}
 
+	// IComparable requires sign(a.CompareTo(b)) to be the opposite of sign(b.CompareTo(a)).
+	// A percent and an absolute value must not both report themselves as the greater one.
+	[TestMethod]
+	public void CompareToPercentAndAbsoluteIsAntisymmetric()
+	{
+		var per = 10.Percents();
+		var abs = new Unit(10m, UnitTypes.Absolute);
+
+		var forward = Math.Sign(per.CompareTo(abs));
+		var backward = Math.Sign(abs.CompareTo(per));
+
+		forward.AssertEqual(-backward, $"CompareTo must be antisymmetric: '{per}' vs '{abs}' gave {forward}, the reverse gave {backward}");
+	}
+
+	[TestMethod]
+	public void CompareToAgreesWithComparisonOperatorsForComparableUnits()
+	{
+		AssertAgrees(10.Percents(), 20.Percents());
+		AssertAgrees(new(20m, UnitTypes.Absolute), new(10m, UnitTypes.Absolute));
+		AssertAgrees(new(10m, UnitTypes.Absolute), new(10m, UnitTypes.Absolute));
+
+		static void AssertAgrees(Unit u1, Unit u2)
+		{
+			var cmp = u1.CompareTo(u2);
+
+			if (cmp > 0)
+				(u1 > u2).AssertTrue($"CompareTo reported '{u1}' greater than '{u2}', but operator > disagrees");
+			else if (cmp < 0)
+				(u1 < u2).AssertTrue($"CompareTo reported '{u1}' less than '{u2}', but operator < disagrees");
+			else
+				(u1 == u2).AssertTrue($"CompareTo reported '{u1}' equal to '{u2}', but operator == disagrees");
+		}
+	}
+
+	/// <summary>
+	/// Equality and ordering have to tell the same story. A pair the equality operator calls equal
+	/// cannot be ordered apart, and a pair CompareTo puts in the same place cannot be unequal: where
+	/// the two disagree, a collection keyed by one and sorted by the other holds the same value twice,
+	/// and neither answer is wrong on its own terms.
+	/// </summary>
+	[TestMethod]
+	public void EqualityAndCompareToAgreeOnEveryPair()
+	{
+#pragma warning disable CS0618
+		Unit[] values =
+		[
+			new(10m, UnitTypes.Absolute),
+			new(20m, UnitTypes.Absolute),
+			10.Percents(),
+			new(10m, UnitTypes.Point),
+			new(10m, UnitTypes.Step),
+			new(10m, UnitTypes.Limit),
+		];
+#pragma warning restore CS0618
+
+		foreach (var first in values)
+		foreach (var second in values)
+		{
+			var equal = first == second;
+			var compared = first.CompareTo(second);
+
+			equal.AssertEqual(compared == 0,
+				$"'{first}' vs '{second}': == says {equal}, CompareTo says {compared}");
+		}
+	}
+
+	[TestMethod]
+	public void CompareToProvidesATransitiveOrderForMixedUnits()
+	{
+#pragma warning disable CS0618
+		Unit[] values =
+		[
+			new(3m, UnitTypes.Limit),
+			5.Percents(),
+			new(-1m, UnitTypes.Absolute),
+			new(1m, UnitTypes.Limit),
+			1.Percents(),
+			new(2m, UnitTypes.Absolute),
+		];
+#pragma warning restore CS0618
+
+		foreach (var first in values)
+		foreach (var second in values)
+		foreach (var third in values)
+		{
+			if (first.CompareTo(second) <= 0 && second.CompareTo(third) <= 0)
+				(first.CompareTo(third) <= 0).AssertTrue($"CompareTo is not transitive for '{first}', '{second}', '{third}'");
+		}
+
+		var sorted = values.ToList();
+		sorted.Sort();
+
+		sorted.Select(v => (v.Type, v.Value)).AssertEqual(
+		[
+			(UnitTypes.Absolute, -1m),
+			(UnitTypes.Absolute, 2m),
+			(UnitTypes.Percent, 1m),
+			(UnitTypes.Percent, 5m),
+#pragma warning disable CS0618
+			(UnitTypes.Limit, 1m),
+			(UnitTypes.Limit, 3m),
+#pragma warning restore CS0618
+		]);
+	}
+
 	[TestMethod]
 	public void NullCast()
 	{
@@ -127,14 +241,14 @@ public class UnitTests
 	public void NullCast2()
 	{
 		Unit value = null;
-		Assert.ThrowsExactly<ArgumentNullException>(() => ((decimal)value).AssertNull());
+		ThrowsExactly<ArgumentNullException>(() => ((decimal)value).AssertNull());
 	}
 
 	[TestMethod]
 	public void NullCast3()
 	{
 		Unit value = null;
-		Assert.ThrowsExactly<ArgumentNullException>(() => ((double)value).AssertNull());
+		ThrowsExactly<ArgumentNullException>(() => ((double)value).AssertNull());
 	}
 
 	[TestMethod]
@@ -204,12 +318,12 @@ public class UnitTests
 		((Unit)10 == null).AssertFalse();
 		((Unit)10 != null).AssertTrue();
 
-		(new Unit(10, UnitTypes.Limit) == new Unit(10, UnitTypes.Limit)).AssertTrue();
-		new Unit(10, UnitTypes.Limit).AssertEqual(new Unit(10, UnitTypes.Limit));
-		(new Unit(10, UnitTypes.Limit) > null).AssertFalse();
-		(new Unit(10, UnitTypes.Limit) < null).AssertFalse();
-		(new Unit(10, UnitTypes.Limit) == null).AssertFalse();
-		(new Unit(10, UnitTypes.Limit) != null).AssertTrue();
+		(new Unit(10, UnitTypes.Absolute) == new Unit(10, UnitTypes.Absolute)).AssertTrue();
+		new Unit(10, UnitTypes.Absolute).AssertEqual(new Unit(10, UnitTypes.Absolute));
+		(new Unit(10, UnitTypes.Absolute) > null).AssertFalse();
+		(new Unit(10, UnitTypes.Absolute) < null).AssertFalse();
+		(new Unit(10, UnitTypes.Absolute) == null).AssertFalse();
+		(new Unit(10, UnitTypes.Absolute) != null).AssertTrue();
 
 		var security = Helper.CreateSecurity();
 
@@ -219,14 +333,17 @@ public class UnitTests
 		(1 == 10.Pips(security)).AssertTrue();
 		(0.9 < 10.Pips(security)).AssertTrue();
 		(1.1 > 10.Pips(security)).AssertTrue();
+#pragma warning disable CS0612 // Type or member is obsolete
 		(20.Pips(security) == 1.Points(security)).AssertTrue();
+#pragma warning restore CS0612 // Type or member is obsolete
 		(10.Pips(security) > null).AssertFalse();
 		(10.Pips(security) < null).AssertFalse();
 		(10.Pips(security) == null).AssertFalse();
 		(10.Pips(security) != null).AssertTrue();
 
-		(10.Points(security) == 1).AssertFalse();
-		(10.Points(security) != 1).AssertTrue();
+#pragma warning disable CS0612 // Type or member is obsolete
+        (10.Points(security) == 1).AssertFalse();
+        (10.Points(security) != 1).AssertTrue();
 		(10.Points(security) > 0.9).AssertTrue();
 		(10.Points(security) < 0.9).AssertFalse();
 		(10.Points(security) > 1.1).AssertTrue();
@@ -239,6 +356,7 @@ public class UnitTests
 		(1.1 < 10.Points(security)).AssertTrue();
 		(20.Pips(security) == 1.Points(security)).AssertTrue();
 		(20.Pips(security) != 1.Points(security)).AssertFalse();
+#pragma warning restore CS0612 // Type or member is obsolete
 	}
 
 	[TestMethod]
@@ -250,14 +368,18 @@ public class UnitTests
 		{
 			var v = RandomGen.GetInt(-1000, 1000);
 
+#pragma warning disable CS0612 // Type or member is obsolete
 			var points = v.Points(security);
+#pragma warning restore CS0612 // Type or member is obsolete
 			var steps = v.Pips(security);
 			var abs = (Unit)(decimal)v;
 
 			var pointAbs = points.Convert(UnitTypes.Absolute);
 			//pointAbs.Security.AssertSame(security);
 			pointAbs.Type.AssertEqual(UnitTypes.Absolute);
+#pragma warning disable CS0618 // Type or member is obsolete
 			pointAbs.Value.AssertEqual(v * security.StepPrice ?? 1m);
+#pragma warning restore CS0618// Type or member is obsolete
 			(pointAbs == points).AssertTrue();
 			pointAbs.Equals(points).AssertTrue();
 
@@ -304,78 +426,71 @@ public class UnitTests
 		}
 	}
 
+	/// <summary>
+	/// A percent mixed with an absolute value is what <see cref="Unit"/> exists for - a stop set to
+	/// "10% away" has to become a price - so the answer must be the one a person works out on paper.
+	/// Two rules describe all of it: a percent is taken of the magnitude of the value it meets
+	/// (10% of 100 and of -100 are both 10), and multiplying by a percent yields that share itself,
+	/// so 100 * 10% is 10 and not 1000. Every expectation below is written out from those two rules;
+	/// none is recomputed here from the formula the operators use, because an oracle that repeats the
+	/// implementation agrees with it however wrong it has become.
+	/// </summary>
 	[TestMethod]
-	public void Arithmetic()
+	public void ArithmeticAgainstWorkedExamples()
 	{
-		var security = Helper.CreateSecurity();
+		var absolute = new Unit(100m, UnitTypes.Absolute);
+		var tenPercent = new Unit(10m, UnitTypes.Percent);
 
-		for (var i = 0; i < 100000; i++)
+		(absolute + tenPercent).AssertEqual(new Unit(110m, UnitTypes.Absolute));
+		(absolute - tenPercent).AssertEqual(new Unit(90m, UnitTypes.Absolute));
+		(absolute * tenPercent).AssertEqual(new Unit(10m, UnitTypes.Absolute));
+		(absolute / tenPercent).AssertEqual(new Unit(10m, UnitTypes.Absolute));
+
+		var negative = new Unit(-100m, UnitTypes.Absolute);
+		(negative + tenPercent).AssertEqual(new Unit(-90m, UnitTypes.Absolute));
+		(negative - tenPercent).AssertEqual(new Unit(-110m, UnitTypes.Absolute));
+
+		// Two values of one kind: the numbers are combined as they stand and the kind is kept.
+		Check(new Unit(100m) + new Unit(25m), 125m, UnitTypes.Absolute, "100 + 25");
+		Check(new Unit(100m) - new Unit(25m), 75m, UnitTypes.Absolute, "100 - 25");
+		Check(new Unit(100m) * new Unit(25m), 2500m, UnitTypes.Absolute, "100 * 25");
+		Check(new Unit(100m) / new Unit(25m), 4m, UnitTypes.Absolute, "100 / 25");
+
+		Check(new Unit(30m, UnitTypes.Percent) + new Unit(12m, UnitTypes.Percent), 42m, UnitTypes.Percent, "30% + 12%");
+		Check(new Unit(30m, UnitTypes.Percent) - new Unit(12m, UnitTypes.Percent), 18m, UnitTypes.Percent, "30% - 12%");
+		Check(new Unit(30m, UnitTypes.Percent) * new Unit(12m, UnitTypes.Percent), 360m, UnitTypes.Percent, "30% * 12%");
+		Check(new Unit(30m, UnitTypes.Percent) / new Unit(12m, UnitTypes.Percent), 2.5m, UnitTypes.Percent, "30% / 12%");
+
+		// 10% of 100 is 10. The answer is an absolute value whichever side the percent stands on,
+		// and the operands keep their order: 10% - 100 is 10 - 100, not 100 - 10.
+		Check(new Unit(100m) + new Unit(10m, UnitTypes.Percent), 110m, UnitTypes.Absolute, "100 + 10%");
+		Check(new Unit(100m) - new Unit(10m, UnitTypes.Percent), 90m, UnitTypes.Absolute, "100 - 10%");
+		Check(new Unit(100m) * new Unit(10m, UnitTypes.Percent), 10m, UnitTypes.Absolute, "100 * 10%");
+		Check(new Unit(100m) / new Unit(10m, UnitTypes.Percent), 10m, UnitTypes.Absolute, "100 / 10%");
+
+		Check(new Unit(10m, UnitTypes.Percent) + new Unit(100m), 110m, UnitTypes.Absolute, "10% + 100");
+		Check(new Unit(10m, UnitTypes.Percent) - new Unit(100m), -90m, UnitTypes.Absolute, "10% - 100");
+		Check(new Unit(10m, UnitTypes.Percent) * new Unit(100m), 10m, UnitTypes.Absolute, "10% * 100");
+		Check(new Unit(10m, UnitTypes.Percent) / new Unit(100m), 0.1m, UnitTypes.Absolute, "10% / 100");
+
+		// The share is taken of the magnitude, so 10% of -100 is 10 and it is that 10 which is then
+		// added, subtracted or reported: a loss of 100 grows to 110 by subtracting a tenth of itself.
+		Check(new Unit(-100m) + new Unit(10m, UnitTypes.Percent), -90m, UnitTypes.Absolute, "-100 + 10%");
+		Check(new Unit(-100m) - new Unit(10m, UnitTypes.Percent), -110m, UnitTypes.Absolute, "-100 - 10%");
+		Check(new Unit(-100m) * new Unit(10m, UnitTypes.Percent), 10m, UnitTypes.Absolute, "-100 * 10%");
+		Check(new Unit(-100m) / new Unit(10m, UnitTypes.Percent), -10m, UnitTypes.Absolute, "-100 / 10%");
+
+		// A negative percent is a share owed back, so it reverses each of the four answers above.
+		Check(new Unit(100m) + new Unit(-10m, UnitTypes.Percent), 90m, UnitTypes.Absolute, "100 + -10%");
+		Check(new Unit(100m) - new Unit(-10m, UnitTypes.Percent), 110m, UnitTypes.Absolute, "100 - -10%");
+		Check(new Unit(100m) * new Unit(-10m, UnitTypes.Percent), -10m, UnitTypes.Absolute, "100 * -10%");
+		Check(new Unit(100m) / new Unit(-10m, UnitTypes.Percent), -10m, UnitTypes.Absolute, "100 / -10%");
+
+		static void Check(Unit result, decimal expectedValue, UnitTypes expectedType, string expression)
 		{
-			var u1 = RandomUnit();
-			var u2 = RandomUnit();
-
-			ProcessArithmetic(u1, u2, u1 + u2, (v1, v2) => v1 + v2, true);
-			ProcessArithmetic(u1, u2, u1 - u2, (v1, v2) => v1 - v2, true);
-			ProcessArithmetic(u1, u2, u1 * u2, (v1, v2) => v1 * v2, false);
-
-			if (u2.Value == 0 || (u1.Value == 0 && u2.Type == UnitTypes.Percent))
-				continue;
-
-			ProcessArithmetic(u1, u2, u1 / u2, (v1, v2) => v1 / v2, false);
+			result.Value.AssertEqual(expectedValue, $"{expression} must be {expectedValue}, got {result.Value}");
+			result.Type.AssertEqual(expectedType, $"{expression} must be measured as {expectedType}, got {result.Type}");
 		}
-	}
-
-	private static void ProcessArithmetic(Unit u1, Unit u2, Unit result, Func<decimal, decimal, decimal> opr, bool transAbs)
-	{
-		//result.Security.AssertSame(security);
-
-		// Check if operation is multiplication
-		var isMultiply = !transAbs && opr(10, 2) == 20;
-
-		if (u1.Type == u2.Type)
-		{
-			var resultValue = opr(u1.Value, u2.Value);
-
-			result.Value.AssertEqual(resultValue);
-			result.Type.AssertEqual(u1.Type);
-		}
-		else
-		{
-			if (u1.Type != UnitTypes.Percent && u2.Type != UnitTypes.Percent)
-			{
-				result.Type.AssertEqual(u1.Type);
-
-				var resultValue = transAbs ? u2.Convert(u1.Type).Value : (decimal)u2;
-
-				resultValue = opr(u1.Value, resultValue);
-
-				result.Value.Round(5).AssertEqual(resultValue.Round(5));
-			}
-			else
-			{
-				result.Type.AssertEqual(u1.Type != UnitTypes.Percent ? u1.Type : u2.Type);
-
-				var abs = u1.Type != UnitTypes.Percent ? u1.Value : u2.Value;
-				var per = u1.Type != UnitTypes.Percent ? u2.Value : u1.Value;
-
-				per = (abs.Abs() * per) / 100;
-
-				// For multiplication, the result is just 'per' (already calculated percentage value)
-				// For other operations, apply the operation
-				var resultValue = isMultiply ? per : (u1.Type != UnitTypes.Percent ? opr(abs, per) : opr(per, abs));
-
-				result.Value.AssertEqual(resultValue);
-			}
-		}
-	}
-
-	private static Unit RandomUnit()
-	{
-		return new(RandomGen.GetInt(-100, 100), RandomGen.GetEnum(
-		[
-			UnitTypes.Absolute,
-			UnitTypes.Percent
-		]));
 	}
 
 	[TestMethod]
@@ -388,14 +503,14 @@ public class UnitTests
 	[TestMethod]
 	public void Empty2()
 	{
-		Assert.ThrowsExactly<ArgumentNullException>(() => "".ToUnit().AssertNull());
+		ThrowsExactly<ArgumentNullException>(() => "".ToUnit().AssertNull());
 		((string)null).ToUnit(false).AssertNull();
 	}
 
 	[TestMethod]
 	public void Empty3()
 	{
-		Assert.ThrowsExactly<ArgumentNullException>(() => ((string)null).ToUnit().AssertNull());
+		ThrowsExactly<ArgumentNullException>(() => ((string)null).ToUnit().AssertNull());
 	}
 
 	[TestMethod]
@@ -430,22 +545,24 @@ public class UnitTests
 		negativePercent.Type.AssertEqual(UnitTypes.Percent);
 		negativePercent.Value.AssertEqual(-50m);
 
+#pragma warning disable CS0618 // Verify unary negation for the legacy enum alias.
 		var limit = new Unit(30m, UnitTypes.Limit);
 		var negativeLimit = -limit;
 		negativeLimit.Type.AssertEqual(UnitTypes.Limit);
+#pragma warning restore CS0618
 		negativeLimit.Value.AssertEqual(-30m);
 	}
 
 	[TestMethod]
-	public void LoadSaveTest()
+	public async Task LoadSaveTest()
 	{
 		var storage = new SettingsStorage();
 		var unit = new Unit(200m, UnitTypes.Percent);
 
-		unit.Save(storage);
+		await unit.SaveAsync(storage, CancellationToken);
 
 		var loadedUnit = new Unit();
-		loadedUnit.Load(storage);
+		await loadedUnit.LoadAsync(storage, CancellationToken);
 
 		loadedUnit.AssertEqual(unit);
 	}
@@ -480,7 +597,7 @@ public class UnitTests
 	[TestMethod]
 	public void UnknownUnitTypeTest()
 	{
-		Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new Unit(100m, (UnitTypes)999));
+		ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new Unit(100m, (UnitTypes)999));
 	}
 
 	[TestMethod]
@@ -489,7 +606,7 @@ public class UnitTests
 		var unit = new Unit(1234.5678m, UnitTypes.Percent);
 
 		// Стандартный вывод
-		unit.ToString().AssertEqual("1234.5678%");
+		unit.ToString(null, CultureInfo.InvariantCulture).AssertEqual("1234.5678%");
 
 		// Формат с двумя десятичными знаками
 		unit.ToString("F2", CultureInfo.InvariantCulture).AssertEqual("1234.57%");
@@ -541,20 +658,23 @@ public class UnitTests
 #pragma warning disable CS0618 // Type or member is obsolete
 		Unit.GetTypeSuffix(UnitTypes.Step).AssertEqual("s");
 		Unit.GetTypeSuffix(UnitTypes.Point).AssertEqual("p");
-#pragma warning restore CS0618 // Type or member is obsolete
 		Unit.GetTypeSuffix(UnitTypes.Limit).AssertEqual("l");
+#pragma warning restore CS0618 // Type or member is obsolete
 
 		// Проверка исключения для неизвестного типа
-		Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = Unit.GetTypeSuffix((UnitTypes)999));
+		ThrowsExactly<ArgumentOutOfRangeException>(() => _ = Unit.GetTypeSuffix((UnitTypes)999));
 	}
 
 	[TestMethod]
-	public void LimitInvalidOperationTest()
+	public void AbsolutePercentOperationTest()
 	{
-		var limit = new Unit(100m, UnitTypes.Limit);
+		var absolute = new Unit(100m, UnitTypes.Absolute);
 		var percent = new Unit(10m, UnitTypes.Percent);
 
-		Assert.ThrowsExactly<ArgumentException>(() => limit + percent);
+		// Absolute + Percent теперь работает (было исключение для Limit)
+		var result = absolute + percent;
+		result.Value.AssertEqual(110m);
+		result.Type.AssertEqual(UnitTypes.Absolute);
 	}
 
 	[TestMethod]
@@ -563,7 +683,7 @@ public class UnitTests
 #pragma warning disable CS0618 // Type or member is obsolete
 		var unit = new Unit(100m, UnitTypes.Step);
 #pragma warning restore CS0618 // Type or member is obsolete
-		Assert.ThrowsExactly<InvalidOperationException>(() => unit.Convert(UnitTypes.Absolute));
+		ThrowsExactly<InvalidOperationException>(() => unit.Convert(UnitTypes.Absolute));
 	}
 
 	[TestMethod]
@@ -590,5 +710,194 @@ public class UnitTests
 
 		clone.AssertEqual(original);
 		original.AssertNotSame(clone);
+	}
+
+	/// <summary>
+	/// The validators take an object, so the bare number a UI editor or a wire frame hands over reaches
+	/// them unchanged. A number is not a measured value - it carries no unit - and must be refused.
+	/// </summary>
+	[TestMethod]
+	public void UnitValidatorsRejectValuesThatAreNotUnits()
+	{
+		IsFalse(new UnitGreaterThanZeroAttribute().IsValid(5m));
+		IsFalse(new UnitNotNegativeAttribute().IsValid(5m));
+		IsFalse(new UnitNullOrMoreZeroAttribute().IsValid(5m));
+		IsFalse(new UnitNullOrNotNegativeAttribute().IsValid(5m));
+	}
+
+	/// <summary>
+	/// The four simple validators differ in exactly two places: whether zero passes, and whether a
+	/// missing value passes. Both are pinned here for all four, in both unit types.
+	/// </summary>
+	[TestMethod]
+	public void UnitValidatorsAgreeOnZeroAndNull()
+	{
+		var zero = new Unit(0m);
+		var positive = new Unit(0.5m, UnitTypes.Percent);
+		var negative = new Unit(-1m);
+
+		IsFalse(new UnitGreaterThanZeroAttribute().IsValid(zero));
+		IsTrue(new UnitGreaterThanZeroAttribute().IsValid(positive));
+		IsFalse(new UnitGreaterThanZeroAttribute().IsValid(negative));
+		IsFalse(new UnitGreaterThanZeroAttribute().IsValid(null));
+
+		IsTrue(new UnitNotNegativeAttribute().IsValid(zero));
+		IsTrue(new UnitNotNegativeAttribute().IsValid(positive));
+		IsFalse(new UnitNotNegativeAttribute().IsValid(negative));
+		IsFalse(new UnitNotNegativeAttribute().IsValid(null));
+
+		IsFalse(new UnitNullOrMoreZeroAttribute().IsValid(zero));
+		IsTrue(new UnitNullOrMoreZeroAttribute().IsValid(positive));
+		IsFalse(new UnitNullOrMoreZeroAttribute().IsValid(negative));
+		IsTrue(new UnitNullOrMoreZeroAttribute().IsValid(null));
+
+		IsTrue(new UnitNullOrNotNegativeAttribute().IsValid(zero));
+		IsTrue(new UnitNullOrNotNegativeAttribute().IsValid(positive));
+		IsFalse(new UnitNullOrNotNegativeAttribute().IsValid(negative));
+		IsTrue(new UnitNullOrNotNegativeAttribute().IsValid(null));
+	}
+
+	/// <summary>
+	/// Both bounds of the range are documented inclusive. A value in different units is not a point on
+	/// the same scale - 3% is neither inside nor outside an absolute 1..5 - so it is refused.
+	/// </summary>
+	[TestMethod]
+	public void UnitRangeIncludesBothBoundsAndItsUnitType()
+	{
+		var range = new UnitRangeAttribute(new Unit(1m), new Unit(5m));
+
+		IsTrue(range.IsValid(new Unit(1m)));
+		IsTrue(range.IsValid(new Unit(3m)));
+		IsTrue(range.IsValid(new Unit(5m)));
+		IsFalse(range.IsValid(new Unit(0.99m)));
+		IsFalse(range.IsValid(new Unit(5.01m)));
+		IsFalse(range.IsValid(new Unit(3m, UnitTypes.Percent)));
+		IsFalse(range.IsValid("3"));
+	}
+
+	/// <summary>
+	/// A range needs two bounds on one scale, the lower one first; neither pair below describes a range
+	/// at all, so building the attribute is where it has to be refused.
+	/// </summary>
+	[TestMethod]
+	public void UnitRangeRefusesBoundsItCannotUse()
+	{
+		Throws<ArgumentOutOfRangeException>(() => new UnitRangeAttribute(new Unit(1m), new Unit(5m, UnitTypes.Percent)));
+		Throws<ArgumentOutOfRangeException>(() => new UnitRangeAttribute(new Unit(5m), new Unit(1m)));
+	}
+
+	/// <summary>
+	/// The grid is Base + N*Step with N not negative. Base 0.1 and step 0.2 give 0.1, 0.3, 0.5, 0.7 and
+	/// so on: 0.4 falls between two points, and 0.05 is below the base, so the grid never reaches it.
+	/// </summary>
+	[TestMethod]
+	public void UnitStepAcceptsOnlyPointsOnItsGrid()
+	{
+		var step = new UnitStepAttribute(new Unit(0.2m), new Unit(0.1m));
+
+		IsTrue(step.IsValid(new Unit(0.1m)));
+		IsTrue(step.IsValid(new Unit(0.3m)));
+		IsTrue(step.IsValid(new Unit(0.7m)));
+		IsFalse(step.IsValid(new Unit(0.4m)));
+		IsFalse(step.IsValid(new Unit(0.05m)));
+		IsFalse(step.IsValid(new Unit(0.3m, UnitTypes.Percent)));
+		IsFalse(step.IsValid("0.3"));
+	}
+
+	/// <summary>
+	/// A step of zero or less names no sequence of points, and a step measured differently from its base
+	/// cannot be added to it; both are refused when the attribute is built.
+	/// </summary>
+	[TestMethod]
+	public void UnitStepRefusesAGridItCannotDefine()
+	{
+		Throws<ArgumentOutOfRangeException>(() => new UnitStepAttribute(new Unit(0m), new Unit(0m)));
+		Throws<ArgumentOutOfRangeException>(() => new UnitStepAttribute(new Unit(-0.2m), new Unit(0m)));
+		Throws<ArgumentOutOfRangeException>(() => new UnitStepAttribute(new Unit(0.2m), new Unit(0.1m, UnitTypes.Percent)));
+	}
+
+	/// <summary>
+	/// A missing value is a separate question from the restriction itself, and only the property that
+	/// declares it optional may pass it.
+	/// </summary>
+	[TestMethod]
+	public void UnitRangeAndStepAcceptNullOnlyWhenNullChecksAreDisabled()
+	{
+		IsFalse(new UnitRangeAttribute(new Unit(1m), new Unit(5m)).IsValid(null));
+		IsTrue(new UnitRangeAttribute(new Unit(1m), new Unit(5m)) { DisableNullCheck = true }.IsValid(null));
+
+		IsFalse(new UnitStepAttribute(new Unit(0.2m), new Unit(0.1m)).IsValid(null));
+		IsTrue(new UnitStepAttribute(new Unit(0.2m), new Unit(0.1m)) { DisableNullCheck = true }.IsValid(null));
+	}
+
+	/// <summary>
+	/// A property of type <see cref="Unit"/> that refuses to be left without a value says so with
+	/// <see cref="RequiredAttribute"/> where a property grid reads it: a grid offers to clear a value only where clearing
+	/// it is possible.
+	/// </summary>
+	[TestMethod]
+	public void AUnitPropertyThatRefusesNoValueIsRequired()
+	{
+		Assembly[] assemblies =
+		[
+			typeof(Unit).Assembly,
+			typeof(Security).Assembly,
+			typeof(RiskPnLRule).Assembly,
+			typeof(MarketEmulatorSettings).Assembly,
+			typeof(Strategy).Assembly,
+			typeof(DiagramElement).Assembly,
+		];
+
+		var refusing = new List<string>();
+		var unmarked = new List<string>();
+
+		foreach (var type in assemblies.Distinct().SelectMany(assembly => assembly.GetExportedTypes()))
+		{
+			if (!type.IsClass || type.IsAbstract || type.ContainsGenericParameters || type.GetConstructor(Type.EmptyTypes) is null)
+				continue;
+
+			var properties = type
+				.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+				.Where(property => property.PropertyType == typeof(Unit) && property.SetMethod?.IsPublic == true && property.GetIndexParameters().Length == 0)
+				.ToArray();
+
+			foreach (var property in properties)
+			{
+				var instance = Activator.CreateInstance(type);
+
+				try
+				{
+					if (!RefusesNoValue(instance, property))
+						continue;
+
+					var name = $"{type.Name}.{property.Name}";
+					refusing.Add(name);
+
+					// What a grid reads: the parameter of a diagram element, the property of anything else.
+					if (TypeDescriptor.GetProperties(instance)[property.Name]?.Attributes[typeof(RequiredAttribute)] is null)
+						unmarked.Add(name);
+				}
+				finally
+				{
+					(instance as IDisposable)?.Dispose();
+				}
+			}
+		}
+
+		IsTrue(refusing.Contains($"{nameof(MarketEmulatorSettings)}.{nameof(MarketEmulatorSettings.PriceLimitOffset)}"), string.Join(", ", refusing));
+		AreEqual(0, unmarked.Count, $"Not marked required: {string.Join(", ", unmarked)}.");
+	}
+
+	private static bool RefusesNoValue(object instance, PropertyInfo property)
+	{
+		try
+		{
+			property.SetValue(instance, null);
+			return false;
+		}
+		catch (TargetInvocationException)
+		{
+			return true;
+		}
 	}
 }

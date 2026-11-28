@@ -1,14 +1,13 @@
 namespace StockSharp.BusinessEntities;
 
 using System.Xml;
-using System.Runtime.CompilerServices;
 
 /// <summary>
 /// Information about electronic board.
 /// </summary>
 [Serializable]
 [DataContract]
-public partial class ExchangeBoard : Equatable<ExchangeBoard>, IPersistable, INotifyPropertyChanged
+public partial class ExchangeBoard : Equatable<ExchangeBoard>, IAsyncPersistable, INotifyPropertyChanged
 {
 	/// <summary>
 	/// Initializes a new instance of the <see cref="ExchangeBoard"/>.
@@ -94,7 +93,7 @@ public partial class ExchangeBoard : Equatable<ExchangeBoard>, IPersistable, INo
 	)]
 	public Exchange Exchange { get; set; }
 
-	private WorkingTime _workingTime = new() { IsEnabled = true };
+	private WorkingTime _workingTime = new();
 
 	/// <summary>
 	/// Board working hours.
@@ -181,19 +180,14 @@ public partial class ExchangeBoard : Equatable<ExchangeBoard>, IPersistable, INo
 		return Code == other.Code && Exchange == other.Exchange;
 	}
 
-	private int _hashCode;
+	private int? _hashCode;
 
 	/// <summary>
 	/// Get the hash code of the object <see cref="ExchangeBoard"/>.
 	/// </summary>
 	/// <returns>A hash code.</returns>
 	public override int GetHashCode()
-	{
-		if (_hashCode == 0)
-			_hashCode = Code.GetHashCode() ^ (Exchange == null ? 0 : Exchange.GetHashCode());
-
-		return _hashCode;
-	}
+		=> _hashCode ??= Code.GetHashCode() ^ (Exchange == null ? 0 : Exchange.GetHashCode());
 
 	/// <summary>
 	/// Create a copy of <see cref="ExchangeBoard"/>.
@@ -215,12 +209,14 @@ public partial class ExchangeBoard : Equatable<ExchangeBoard>, IPersistable, INo
 	/// Load settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Load(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		Exchange = storage.GetValue<SettingsStorage>(nameof(Exchange))?.Load<Exchange>();
+		Exchange = await storage.GetValueAsync<Exchange>(nameof(Exchange), cancellationToken: cancellationToken);
 		Code = storage.GetValue<string>(nameof(Code));
 		ExpiryTime = storage.GetValue<TimeSpan>(nameof(ExpiryTime));
-		WorkingTime = storage.GetValue<SettingsStorage>(nameof(WorkingTime)).Load<WorkingTime>();
+		WorkingTime = await storage.GetValue<SettingsStorage>(nameof(WorkingTime)).LoadAsync<WorkingTime>(cancellationToken);
 		TimeZone = storage.GetValue(nameof(TimeZone), TimeZone);
 	}
 
@@ -228,14 +224,16 @@ public partial class ExchangeBoard : Equatable<ExchangeBoard>, IPersistable, INo
 	/// Save settings.
 	/// </summary>
 	/// <param name="storage">Settings storage.</param>
-	public void Save(SettingsStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		storage.SetValue(nameof(Exchange), Exchange?.Save());
+		storage.SetValue(nameof(Exchange), Exchange is null ? null : await Exchange.SaveAsync(cancellationToken));
 		storage.SetValue(nameof(Code), Code);
 		//storage.SetValue(nameof(IsSupportMarketOrders), IsSupportMarketOrders);
 		//storage.SetValue(nameof(IsSupportAtomicReRegister), IsSupportAtomicReRegister);
 		storage.SetValue(nameof(ExpiryTime), ExpiryTime);
-		storage.SetValue(nameof(WorkingTime), WorkingTime.Save());
+		storage.SetValue(nameof(WorkingTime), await WorkingTime.SaveAsync(cancellationToken));
 		storage.SetValue(nameof(TimeZone), TimeZone);
 	}
 }

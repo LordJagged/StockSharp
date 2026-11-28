@@ -1,13 +1,11 @@
 ﻿namespace StockSharp.Algo.Storages;
 
-using Ecng.Linq;
-
 /// <summary>
 /// <see cref="IMarketDataStorage"/> cache.
 /// </summary>
-public class MarketDataStorageCache : Cloneable<MarketDataStorageCache>
+public class MarketDataStorageCache
 {
-	private readonly SynchronizedDictionary<(SecurityId, DataType, DateTime), (DateTime lastAccess, Message[] data)> _cache = [];
+	private readonly SynchronizedDictionary<(SecurityId, DataType, string scope, DateTime), (DateTime lastAccess, Message[] data)> _cache = [];
 
 	private int _limit = 1000;
 
@@ -26,8 +24,14 @@ public class MarketDataStorageCache : Cloneable<MarketDataStorageCache>
 		}
 	}
 
-	/// <inheritdoc/>
-	public override MarketDataStorageCache Clone() => new() { Limit = Limit };
+	/// <summary>
+	/// Invalidate cache for specified key.
+	/// </summary>
+	/// <param name="securityId"><see cref="SecurityId"/>.</param>
+	/// <param name="dataType"><see cref="DataType"/>.</param>
+	/// <param name="date">Date to invalidate.</param>
+	public void Invalidate(SecurityId securityId, DataType dataType, DateTime date)
+		=> _cache.Remove((securityId, dataType, null, date));
 
 	/// <summary>
 	/// Get data asynchronously.
@@ -37,38 +41,61 @@ public class MarketDataStorageCache : Cloneable<MarketDataStorageCache>
 	/// <param name="dataType"><see cref="DataType"/>.</param>
 	/// <param name="date">Date to load.</param>
 	/// <param name="loadIfNeed">Handler to load data from real storage.</param>
-	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Data.</returns>
-	public async IAsyncEnumerable<Message> GetMessagesAsync<TEnumerable>(SecurityId securityId, DataType dataType, DateTime date, Func<DateTime, CancellationToken, TEnumerable> loadIfNeed, [EnumeratorCancellation]CancellationToken cancellationToken)
+	public IAsyncEnumerable<Message> GetMessagesAsync<TEnumerable>(SecurityId securityId, DataType dataType, DateTime date, Func<DateTime, TEnumerable> loadIfNeed)
+		where TEnumerable : IAsyncEnumerable<Message>
+		=> GetMessagesAsync(securityId, dataType, null, date, loadIfNeed);
+
+	/// <summary>
+	/// Get data of a day asynchronously for data that is not one series of one security: a day of several series replayed
+	/// together, named by what they are.
+	/// </summary>
+	/// <typeparam name="TEnumerable">Type of data collection.</typeparam>
+	/// <param name="scope">What the data of the day is made of; the same day of different data is cached apart.</param>
+	/// <param name="date">Date to load.</param>
+	/// <param name="loadIfNeed">Handler to load data from real storage.</param>
+	/// <returns>Data.</returns>
+	public IAsyncEnumerable<Message> GetMessagesAsync<TEnumerable>(string scope, DateTime date, Func<DateTime, TEnumerable> loadIfNeed)
+		where TEnumerable : IAsyncEnumerable<Message>
+		=> GetMessagesAsync(default, null, scope ?? throw new ArgumentNullException(nameof(scope)), date, loadIfNeed);
+
+	private IAsyncEnumerable<Message> GetMessagesAsync<TEnumerable>(SecurityId securityId, DataType dataType, string scope, DateTime date, Func<DateTime, TEnumerable> loadIfNeed)
 		where TEnumerable : IAsyncEnumerable<Message>
 	{
-		//if (dataType is null)
-		//	throw new ArgumentNullException(nameof(dataType));
-
 		if (loadIfNeed is null)
 			throw new ArgumentNullException(nameof(loadIfNeed));
 
-		var now = DateTime.UtcNow;
+		return Impl(this, securityId, dataType, scope, date, loadIfNeed);
 
-		var key = (securityId, dataType, date);
-
-		if (!_cache.TryGetValue(key, out var t))
+		static async IAsyncEnumerable<Message> Impl(MarketDataStorageCache cache, SecurityId securityId, DataType dataType, string scope, DateTime date, Func<DateTime, TEnumerable> loadIfNeed, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
-			var data = await loadIfNeed(date, cancellationToken).ToArrayAsync2(cancellationToken);
-			t = (now, data.ToArray());
+			cancellationToken.ThrowIfCancellationRequested();
 
-			if (_cache.Count > Limit)
+			var now = DateTime.UtcNow;
+
+			var key = (securityId, dataType, scope, date);
+
+			if (!cache._cache.TryGetValue(key, out var t))
 			{
-				lock (_cache.SyncRoot)
-					_cache.RemoveRange([.. _cache.OrderBy(p => p.Value.lastAccess).Take(500)]);
+				var data = await loadIfNeed(date).ToArrayAsync(cancellationToken);
+				t = (now, data);
+
+				if (cache._cache.Count > cache.Limit)
+				{
+					using (cache._cache.EnterScope())
+						cache._cache.RemoveRange([.. cache._cache.OrderBy(p => p.Value.lastAccess).Take(500)]);
+				}
+			}
+			else
+				t.lastAccess = now;
+
+			cache._cache[key] = t;
+
+			foreach (var msg in t.data)
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+				yield return msg;
 			}
 		}
-		else
-			t.lastAccess = now;
-
-		_cache[key] = t;
-
-		foreach (var msg in t.data)
-			yield return msg;
 	}
 }

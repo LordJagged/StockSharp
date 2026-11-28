@@ -10,87 +10,196 @@ using StockSharp.Algo.Candles.Compression;
 /// </remarks>
 /// <param name="settings">Storage settings.</param>
 /// <param name="candleBuilderProvider">Candle builders provider.</param>
-public class StorageProcessor(StorageCoreSettings settings, CandleBuilderProvider candleBuilderProvider)
+public class StorageProcessor(StorageCoreSettings settings, CandleBuilderProvider candleBuilderProvider) : IStorageProcessor
 {
-	private readonly SynchronizedSet<long> _fullyProcessedSubscriptions = [];
+	private const int MaxTrackedItems = 1_000;
 
-	/// <summary>
-	/// Storage settings.
-	/// </summary>
-	public StorageCoreSettings Settings { get; } = settings ?? throw new ArgumentNullException(nameof(settings));
-
-	/// <summary>
-	/// Candle builders provider.
-	/// </summary>
-	public CandleBuilderProvider CandleBuilderProvider { get; } = candleBuilderProvider ?? throw new ArgumentNullException(nameof(candleBuilderProvider));
-
-	/// <summary>
-	/// To reset the state.
-	/// </summary>
-	public void Reset()
+	private sealed class RecentIdSet(int capacity)
 	{
-		_fullyProcessedSubscriptions.Clear();
+		private readonly Dictionary<long, LinkedListNode<long>> _nodes = [];
+		private readonly LinkedList<long> _order = [];
+
+		public void Add(long id)
+		{
+			if (_nodes.TryGetValue(id, out var existing))
+			{
+				_order.Remove(existing);
+				_order.AddLast(existing);
+				return;
+			}
+
+			var node = _order.AddLast(id);
+			_nodes.Add(id, node);
+
+			if (_nodes.Count <= capacity)
+				return;
+
+			var oldest = _order.First;
+			_order.RemoveFirst();
+			_nodes.Remove(oldest.Value);
+		}
+
+		public bool Remove(long id)
+		{
+			if (!_nodes.Remove(id, out var node))
+				return false;
+
+			_order.Remove(node);
+			return true;
+		}
+
+		public void Clear()
+		{
+			_nodes.Clear();
+			_order.Clear();
+		}
 	}
 
-	/// <summary>
-	/// Process <see cref="MarketDataMessage"/>.
-	/// </summary>
-	/// <param name="message">Market-data message (uses as a subscribe/unsubscribe in outgoing case, confirmation event in incoming case).</param>
-	/// <param name="newOutMessage">New message event.</param>
-	/// <returns>Market-data message (uses as a subscribe/unsubscribe in outgoing case, confirmation event in incoming case).</returns>
-	public MarketDataMessage ProcessMarketData(MarketDataMessage message, Action<Message> newOutMessage)
+	private readonly Lock _sync = new();
+	private readonly RecentIdSet _fullyProcessedSubscriptions = new(MaxTrackedItems);
+	private readonly HashSet<long> _servedSubscriptions = [];
+
+	/// <inheritdoc/>
+	public StorageCoreSettings Settings { get; } = settings ?? throw new ArgumentNullException(nameof(settings));
+
+	/// <inheritdoc/>
+	public CandleBuilderProvider CandleBuilderProvider { get; } = candleBuilderProvider ?? throw new ArgumentNullException(nameof(candleBuilderProvider));
+
+	void IStorageProcessor.Reset()
+	{
+		using (_sync.EnterScope())
+		{
+			_fullyProcessedSubscriptions.Clear();
+			_servedSubscriptions.Clear();
+		}
+	}
+
+	void IStorageProcessor.ProcessSubscriptionResult(Message message)
 	{
 		if (message == null)
 			throw new ArgumentNullException(nameof(message));
 
-		if (newOutMessage is null)
-			throw new ArgumentNullException(nameof(newOutMessage));
+		var subscriptionId = message switch
+		{
+			SubscriptionFinishedMessage finished => finished.OriginalTransactionId,
+			SubscriptionResponseMessage response when !response.IsOk() => response.OriginalTransactionId,
+			_ => 0,
+		};
 
-		if (message.From == null /*&& Settings.DaysLoad == TimeSpan.Zero*/)
-			return message;
+		if (subscriptionId == 0)
+			return;
+
+		using (_sync.EnterScope())
+		{
+			_servedSubscriptions.Remove(subscriptionId);
+			_fullyProcessedSubscriptions.Remove(subscriptionId);
+		}
+	}
+
+	async IAsyncEnumerable<Message> IStorageProcessor.ProcessMarketData(MarketDataMessage message, [EnumeratorCancellation] CancellationToken cancellationToken)
+	{
+		if (message == null)
+			throw new ArgumentNullException(nameof(message));
+
+		// No start date and no count — forward upstream, nothing to serve from storage.
+		// A count request without From is a "last Count records" query and is served
+		// from the tail of the storage (resolved in StorageHelper.GetRangeAsync).
+		// An unsubscribe carries no range of its own and is answered below by the subscription it ends.
+		if (message.IsSubscribe && message.From == null && !(message.Count > 0) /*&& Settings.DaysLoad == TimeSpan.Zero*/)
+		{
+			yield return message;
+			yield break;
+		}
+
+		MarketDataMessage forwardMessage = message;
 
 		if (message.IsSubscribe)
 		{
-			if (message.SecurityId == default)
-				return message;
+			// One processor can sit in more than one wrapper of the same pipeline, and history a
+			// subscriber asked for once has to arrive once: the second pass only passes the request on.
+			var shouldLoad = false;
 
-			var transactionId = message.TransactionId;
-
-			var t = Settings.LoadMessages(CandleBuilderProvider, message, newOutMessage);
-
-			if (message.To != null && t != null && (message.To <= t.Value.lastDate || t.Value.left == 0))
+			if (message.SecurityId != default)
 			{
-				_fullyProcessedSubscriptions.Add(transactionId);
-				newOutMessage(new SubscriptionFinishedMessage { OriginalTransactionId = transactionId });
-
-				return null;
+				using (_sync.EnterScope())
+					shouldLoad = _servedSubscriptions.Add(message.TransactionId);
 			}
 
-			if (t != null)
+			if (shouldLoad)
 			{
-				if (!(message.DataType2 == DataType.MarketDepth && message.From == null && message.To == null))
+				var transactionId = message.TransactionId;
+				var context = new StorageLoadContext
 				{
-					var clone = message.TypedClone();
-					clone.From = t.Value.lastDate;
-					clone.Count = t.Value.left;
-					message = clone;
-					message.ValidateBounds();
+					PreserveRequestedStart = message.To is null &&
+						message.BuildMode == MarketDataBuildModes.LoadAndBuild &&
+						message.DataType2.IsTFCandles,
+				};
+				var retainServed = false;
+
+				try
+				{
+					await foreach (var outMsg in Settings.LoadMessagesAsync(CandleBuilderProvider, message, context, cancellationToken))
+						yield return outMsg;
+
+					// The request is complete when storage reached the end of the range, and equally when
+					// the asked-for Count ran out - a remainder of an exhausted Count is a request for nothing.
+					if (context.HasData && (context.Left == 0 || (message.To != null && message.To <= context.LastDate)))
+					{
+						using (_sync.EnterScope())
+						{
+							if (_servedSubscriptions.Remove(transactionId))
+								_fullyProcessedSubscriptions.Add(transactionId);
+						}
+
+						yield return new SubscriptionFinishedMessage { OriginalTransactionId = transactionId };
+						forwardMessage = null;
+					}
+					else if (context.HasData)
+					{
+						if (!(message.DataType2 == DataType.MarketDepth && message.From == null && message.To == null))
+						{
+							var clone = message.TypedClone();
+							clone.From = context.LastDate;
+							clone.Count = context.Left;
+							forwardMessage = clone;
+							forwardMessage.ValidateBounds();
+						}
+					}
+
+					retainServed = forwardMessage != null;
+				}
+				finally
+				{
+					if (!retainServed)
+					{
+						using (_sync.EnterScope())
+							_servedSubscriptions.Remove(transactionId);
+					}
 				}
 			}
 		}
 		else
 		{
-			if (_fullyProcessedSubscriptions.Remove(message.OriginalTransactionId))
+			bool fullyProcessed;
+
+			using (_sync.EnterScope())
 			{
-				newOutMessage(new SubscriptionResponseMessage
+				_servedSubscriptions.Remove(message.OriginalTransactionId);
+				fullyProcessed = _fullyProcessedSubscriptions.Remove(message.OriginalTransactionId);
+			}
+
+			if (fullyProcessed)
+			{
+				yield return new SubscriptionResponseMessage
 				{
 					OriginalTransactionId = message.TransactionId,
-				});
+				};
 
-				return null;
+				forwardMessage = null;
 			}
 		}
 
-		return message;
+		if (forwardMessage != null)
+			yield return forwardMessage;
 	}
 }

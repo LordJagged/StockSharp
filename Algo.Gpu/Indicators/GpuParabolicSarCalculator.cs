@@ -169,11 +169,11 @@ public class GpuParabolicSarCalculator : GpuIndicatorCalculatorBase<ParabolicSar
 			{
 				Time = candle.Time,
 				Value = float.NaN,
-				IsFormed = 0
+				IsFormed = 1
 			};
 
 			var count = i + 1;
-			if (count < 3)
+			if (count < 2)
 			{
 				flatResults[resIndex] = result;
 				continue;
@@ -181,14 +181,13 @@ public class GpuParabolicSarCalculator : GpuIndicatorCalculatorBase<ParabolicSar
 
 			float value;
 
-			if (count == 3)
+			if (count == 2)
 			{
-				var prev1 = flatCandles[globalIdx - 1];
-				var prev2 = flatCandles[globalIdx - 2];
+				var previous = flatCandles[globalIdx - 1];
 
-				longPosition = candle.High > prev1.High;
-				var maxHigh = MathF.Max(candle.High, MathF.Max(prev1.High, prev2.High));
-				var minLow = MathF.Min(candle.Low, MathF.Min(prev1.Low, prev2.Low));
+				longPosition = candle.High > previous.High;
+				var maxHigh = MathF.Max(candle.High, previous.High);
+				var minLow = MathF.Min(candle.Low, previous.Low);
 				xp = longPosition ? maxHigh : minLow;
 				af = acceleration;
 				value = xp + (longPosition ? -1f : 1f) * (maxHigh - minLow) * af;

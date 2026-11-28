@@ -10,6 +10,8 @@ open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
 
+open FSharp.Control
+
 open StockSharp.Algo.Analytics
 open StockSharp.Algo.Storages
 open StockSharp.Algo.Candles
@@ -34,42 +36,58 @@ type NormalizePriceScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // Create a chart for normalized close prices
-                let chart = panel.CreateChart<DateTime, decimal>()
+            task {
+                cancellationToken.ThrowIfCancellationRequested()
 
-                // Iterate over each security
-                for security in securities do
-                    // Stop if user cancels execution
-                    if cancellationToken.IsCancellationRequested then
-                        ()
-                    else
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
+                else
+                    // Create a chart for normalized close prices
+                    let chart = panel.CreateChart<DateTime, decimal>()
+                    let mutable idx = 0
+
+                    // Iterate over each security
+                    for security in securities do
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        idx <- idx + 1
+                        logs.LogInfo("Processing {0} of {1}: {2}...", idx, securities.Length, security)
+                        cancellationToken.ThrowIfCancellationRequested()
+
                         // Dictionary to store time -> normalized close price
                         let series = Dictionary<DateTime, decimal>()
 
                         // Get candle storage for this security
-                        let candleStorage =
-                            storage.GetCandleMessageStorage(security, dataType, drive, format)
+                        let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
 
                         // We'll store the first close price in a mutable option
                         let mutable firstClose: decimal option = None
+                        let mutable prevDate = DateOnly.MinValue
 
                         // Load candles and normalize close prices
-                        for candle in candleStorage.Load(fromDate, toDate) do
-                            match firstClose with
-                            | None ->
-                                // First close is not set yet, initialize it
-                                firstClose <- Some candle.ClosePrice
-                                // Normalized value is 1 at the first candle
-                                series.[candle.OpenTime] <- 1m
-                            | Some fc ->
-                                // Divide by the first close price to normalize
-                                series.[candle.OpenTime] <- candle.ClosePrice / fc
+                        do! candleStorage.LoadAsync(fromDate, toDate).WithEnforcedCancellation(cancellationToken)
+                            |> TaskSeq.iter (fun candle ->
+                                cancellationToken.ThrowIfCancellationRequested()
+
+                                let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                if currDate <> prevDate then
+                                    prevDate <- currDate
+                                    logs.LogInfo("  {0}...", currDate)
+                                    cancellationToken.ThrowIfCancellationRequested()
+
+                                match firstClose with
+                                | None ->
+                                    // A zero first close provides no normalization base. Remember it,
+                                    // but do not draw the raw price as if it were a ratio of one.
+                                    firstClose <- Some candle.ClosePrice
+                                    if candle.ClosePrice <> 0m then
+                                        series.[candle.OpenTime] <- 1m
+                                | Some fc ->
+                                    // Divide by the first close price to normalize
+                                    if fc <> 0m then
+                                        series.[candle.OpenTime] <- candle.ClosePrice / fc
+                            )
 
                         // Add the series for this security to the chart
                         chart.Append(security.ToStringId(), series.Keys, series.Values)
-
-                Task.CompletedTask
+            }

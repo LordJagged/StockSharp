@@ -11,7 +11,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 {
 	private class SubscriptionInfo
 	{
-		public readonly SyncObject Lock = new();
+		public readonly AsyncLock Lock = new();
 
 		public SubscriptionInfo(MarketDataMessage origin)
 		{
@@ -30,7 +30,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 	private readonly SynchronizedDictionary<long, SubscriptionInfo> _subscriptionIds = [];
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -39,25 +39,25 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 				break;
 
 			case MessageTypes.MarketData:
-				message = ProcessMarketDataRequest((MarketDataMessage)message);
+				message = await ProcessMarketDataRequest((MarketDataMessage)message, cancellationToken);
 				break;
 		}
 
-		return base.OnSendInMessage(message);
+		await base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
-	private MarketDataMessage ProcessMarketDataRequest(MarketDataMessage message)
+	private async ValueTask<MarketDataMessage> ProcessMarketDataRequest(MarketDataMessage message, CancellationToken cancellationToken)
 	{
 		if (message.IsSubscribe)
 		{
-			if (message.SecurityId == default || !InnerAdapter.IsMarketDataTypeSupported(DataType.OrderLog))
+			if (message.SecurityId == default || !await InnerAdapter.IsMarketDataTypeSupportedAsync(DataType.OrderLog, cancellationToken))
 				return message;
 
 			var isBuild = message.BuildMode == MarketDataBuildModes.Build && message.BuildFrom == DataType.OrderLog;
 
 			if (message.DataType2 == DataType.MarketDepth)
 			{
-				if (isBuild || !InnerAdapter.IsMarketDataTypeSupported(message.DataType2))
+				if (isBuild || !await InnerAdapter.IsMarketDataTypeSupportedAsync(message.DataType2, cancellationToken))
 				{
 					var builder = message.DepthBuilder ?? InnerAdapter.CreateOrderLogMarketDepthBuilder(message.SecurityId);
 
@@ -71,7 +71,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 			}
 			else if (message.DataType2 == DataType.Ticks)
 			{
-				if (isBuild || !InnerAdapter.IsMarketDataTypeSupported(message.DataType2))
+				if (isBuild || !await InnerAdapter.IsMarketDataTypeSupportedAsync(message.DataType2, cancellationToken))
 				{
 					_subscriptionIds.Add(message.TransactionId, new SubscriptionInfo(message.TypedClone()));
 
@@ -98,7 +98,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -111,16 +111,16 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 				{
 					if (TryRemoveSubscription(id, out var info))
 					{
-						lock (info.Lock)
+						using (await info.Lock.LockAsync(cancellationToken))
 							info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Error, id, this);
 					}
 				}
 				else if (_subscriptionIds.TryGetValue(id, out var info) && info.State != SubscriptionStates.Online)
 				{
-					lock (info.Lock)
-					{
-						QuoteChangeMessage snapshot = null;
+					QuoteChangeMessage snapshot = null;
 
+					using (await info.Lock.LockAsync(cancellationToken))
+					{
 						info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Online, id, this);
 
 						if (!info.IsTicks)
@@ -130,11 +130,11 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 						}
 
 						if (snapshot != null)
-						{
 							snapshot.SetSubscriptionIds(subscriptionId: id);
-							base.OnInnerAdapterNewOutMessage(snapshot);
-						}
 					}
+
+					if (snapshot != null)
+						await base.OnInnerAdapterNewOutMessageAsync(snapshot, cancellationToken);
 				}
 
 				break;
@@ -145,7 +145,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 
 				if (TryRemoveSubscription(id, out var info))
 				{
-					lock (info.Lock)
+					using (await info.Lock.LockAsync(cancellationToken))
 						info.State = info.State.ChangeSubscriptionState(SubscriptionStates.Finished, id, this);
 				}
 
@@ -159,17 +159,17 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 				var execMsg = (ExecutionMessage)message;
 
 				if (execMsg.DataType == DataType.OrderLog && execMsg.IsSystem != false)
-					message = ProcessBuilders(execMsg);
+					message = await ProcessBuildersAsync(execMsg, cancellationToken);
 
 				break;
 			}
 		}
 
 		if (message != null)
-			base.OnInnerAdapterNewOutMessage(message);
+			await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
-	private Message ProcessBuilders(ExecutionMessage execMsg)
+	private async ValueTask<Message> ProcessBuildersAsync(ExecutionMessage execMsg, CancellationToken cancellationToken)
 	{
 		List<long> nonBuilderIds = null;
 
@@ -192,7 +192,7 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 				{
 					QuoteChangeMessage depth;
 
-					lock (info.Lock)
+					using (await info.Lock.LockAsync(cancellationToken))
 					{
 						depth = info.Builder.Update(execMsg);
 
@@ -207,20 +207,22 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 					if (depth != null)
 					{
 						depth.SetSubscriptionIds(subscriptionId: subscriptionId);
-						base.OnInnerAdapterNewOutMessage(depth);
+						await base.OnInnerAdapterNewOutMessageAsync(depth, cancellationToken);
 					}
 				}
 				catch (Exception ex)
 				{
 					// если ОЛ поврежден, то не нарушаем весь цикл обработки сообщения
 					// а только выводим сообщение в лог
-					base.OnInnerAdapterNewOutMessage(ex.ToErrorMessage());
+					await base.OnInnerAdapterNewOutMessageAsync(ex.ToErrorMessage(), cancellationToken);
 				}
 			}
 			else
 			{
 				LogDebug("OL->TICK processing {0}.", execMsg.SecurityId);
-				base.OnInnerAdapterNewOutMessage(execMsg.ToTick());
+				var tick = execMsg.ToTick();
+				tick.SetSubscriptionIds(subscriptionId: subscriptionId);
+				await base.OnInnerAdapterNewOutMessageAsync(tick, cancellationToken);
 			}
 		}
 
@@ -234,6 +236,8 @@ public class OrderLogMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapt
 	/// <summary>
 	/// Create a copy of <see cref="OrderLogMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone() => new OrderLogMessageAdapter(InnerAdapter.TypedClone());
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
+		=> new OrderLogMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 }

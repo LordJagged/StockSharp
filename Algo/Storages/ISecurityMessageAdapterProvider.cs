@@ -1,11 +1,11 @@
 namespace StockSharp.Algo.Storages;
 
-using Key = Tuple<SecurityId, DataType>;
+using Key = ValueTuple<SecurityId, DataType>;
 
 /// <summary>
 /// The security based message adapter's provider interface.
 /// </summary>
-public interface ISecurityMessageAdapterProvider : IMappingMessageAdapterProvider<Key>
+public interface ISecurityMessageAdapterProvider : IMappingMessageAdapterProvider<(SecurityId secId, DataType dt)>
 {
 	/// <summary>
 	/// Get adapter by the specified security id.
@@ -43,8 +43,9 @@ public class InMemorySecurityMessageAdapterProvider : ISecurityMessageAdapterPro
 	public IEnumerable<KeyValuePair<Key, Guid>> Adapters => _adapters.CachedPairs;
 
 	/// <inheritdoc />
-	public void Init()
+	public ValueTask InitAsync(CancellationToken cancellationToken)
 	{
+		return default;
 	}
 
 	/// <inheritdoc />
@@ -59,13 +60,13 @@ public class InMemorySecurityMessageAdapterProvider : ISecurityMessageAdapterPro
 	/// <inheritdoc />
 	public bool SetAdapter(Key key, Guid adapterId)
 	{
-		if (key == null)
+		if (key == default)
 			throw new ArgumentNullException(nameof(key));
 
 		if (adapterId == default)
 			throw new ArgumentNullException(nameof(adapterId));
 
-		lock (_adapters.SyncRoot)
+		using (_adapters.EnterScope())
 		{
 			var prev = TryGetAdapter(key);
 
@@ -92,13 +93,13 @@ public class InMemorySecurityMessageAdapterProvider : ISecurityMessageAdapterPro
 	/// <inheritdoc />
 	public Guid? TryGetAdapter(SecurityId securityId, DataType dataType)
 	{
-		return TryGetAdapter(Tuple.Create(securityId, dataType));
+		return TryGetAdapter((securityId, dataType));
 	}
 
 	/// <inheritdoc />
 	public bool SetAdapter(SecurityId securityId, DataType dataType, Guid adapterId)
 	{
-		return SetAdapter(Tuple.Create(securityId, dataType), adapterId);
+		return SetAdapter((securityId, dataType), adapterId);
 	}
 }
 
@@ -110,18 +111,35 @@ public class CsvSecurityMessageAdapterProvider : ISecurityMessageAdapterProvider
 	private readonly InMemorySecurityMessageAdapterProvider _inMemory = new();
 
 	private readonly string _fileName;
+	private readonly ChannelExecutor _executor;
+	private readonly IFileSystem _fileSystem;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="CsvSecurityMessageAdapterProvider"/>.
 	/// </summary>
 	/// <param name="fileName">File name.</param>
-	public CsvSecurityMessageAdapterProvider(string fileName)
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	[Obsolete("Use IFileSystem overload.")]
+	public CsvSecurityMessageAdapterProvider(string fileName, ChannelExecutor executor)
+		: this(Paths.FileSystem, fileName, executor)
 	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="CsvSecurityMessageAdapterProvider"/>.
+	/// </summary>
+	/// <param name="fileSystem"><see cref="IFileSystem"/></param>
+	/// <param name="fileName">File name.</param>
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	public CsvSecurityMessageAdapterProvider(IFileSystem fileSystem, string fileName, ChannelExecutor executor)
+	{
+		_fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+
 		if (fileName.IsEmpty())
 			throw new ArgumentNullException(nameof(fileName));
 
 		_fileName = fileName;
-		_delayAction = new DelayAction(ex => ex.LogError());
+		_executor = executor ?? throw new ArgumentNullException(nameof(executor));
 
 		_inMemory.Changed += InMemoryOnChanged;
 	}
@@ -131,27 +149,16 @@ public class CsvSecurityMessageAdapterProvider : ISecurityMessageAdapterProvider
 		Changed?.Invoke(key, adapterId, changeType);
 	}
 
-	private DelayAction _delayAction;
-
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	public DelayAction DelayAction
-	{
-		get => _delayAction;
-		set => _delayAction = value ?? throw new ArgumentNullException(nameof(value));
-	}
-
 	/// <inheritdoc />
 	public IEnumerable<KeyValuePair<Key, Guid>> Adapters => _inMemory.Adapters;
 
 	/// <inheritdoc />
-	public void Init()
+	public async ValueTask InitAsync(CancellationToken cancellationToken)
 	{
-		_inMemory.Init();
+		await _inMemory.InitAsync(cancellationToken);
 
-		if (File.Exists(_fileName))
-			Load();
+		if (_fileSystem.FileExists(_fileName))
+			await LoadAsync(cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -185,19 +192,17 @@ public class CsvSecurityMessageAdapterProvider : ISecurityMessageAdapterProvider
 		if (!_inMemory.SetAdapter(securityId, dataType, adapterId))
 			return false;
 
-		Save(has, has ? _inMemory.Adapters : [new KeyValuePair<Key, Guid>(Tuple.Create(securityId, dataType), adapterId)]);
+		Save(has, has ? _inMemory.Adapters : [new KeyValuePair<Key, Guid>((securityId, dataType), adapterId)]);
 		return true;
 	}
 
-	private void Load()
+	private async ValueTask LoadAsync(CancellationToken cancellationToken)
 	{
-		using var stream = new FileStream(_fileName, FileMode.Open, FileAccess.Read);
+		using var reader = _fileSystem.OpenRead(_fileName).CreateCsvReader(Encoding.UTF8, false);
 
-		var reader = stream.CreateCsvReader(Encoding.UTF8);
+		await reader.NextLineAsync(cancellationToken);
 
-		reader.NextLine();
-
-		while (reader.NextLine())
+		while (await reader.NextLineAsync(cancellationToken))
 		{
 			var securityId = new SecurityId
 			{
@@ -220,38 +225,52 @@ public class CsvSecurityMessageAdapterProvider : ISecurityMessageAdapterProvider
 
 	private void Save(bool overwrite, IEnumerable<KeyValuePair<Key, Guid>> adapters)
 	{
-		DelayAction.DefaultGroup.Add(() =>
+		var arr = adapters.ToArray();
+
+		_executor.Add(async t =>
 		{
-			var appendHeader = overwrite || !File.Exists(_fileName) || new FileInfo(_fileName).Length == 0;
+			var appendHeader = overwrite || !_fileSystem.FileExists(_fileName) || _fileSystem.GetFileLength(_fileName) == 0;
+
+			if (arr.Length == 0)
+			{
+				if (appendHeader)
+					_fileSystem.DeleteFile(_fileName);
+
+				return;
+			}
+
 			var mode = overwrite ? FileMode.Create : FileMode.Append;
 
-			using var writer = new TransactionFileStream(_fileName, mode).CreateCsvWriter();
+			using var stream = new TransactionFileStream(_fileSystem, _fileName, mode);
+			using var writer = stream.CreateCsvWriter();
 
 			if (appendHeader)
 			{
-				writer.WriteRow(
+				await writer.WriteRowAsync(
 				[
 					"Symbol",
 					"Board",
 					"MessageType",
 					"Arg",
 					"Adapter",
-				]);
+				], t);
 			}
 
-			foreach (var pair in adapters)
+			foreach (var pair in arr)
 			{
 				var dataType = pair.Key.Item2?.FormatToString();
 
-				writer.WriteRow(
+				await writer.WriteRowAsync(
 				[
 					pair.Key.Item1.SecurityCode,
 					pair.Key.Item1.BoardCode,
 					dataType?.type,
 					dataType?.arg,
 					pair.Value.To<string>()
-				]);
+				], t);
 			}
+
+			await writer.CommitAsync(t);
 		});
 	}
 }

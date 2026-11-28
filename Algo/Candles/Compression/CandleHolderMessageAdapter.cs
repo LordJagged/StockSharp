@@ -12,7 +12,7 @@ public class CandleHolderMessageAdapter(IMessageAdapter innerAdapter) : MessageA
 	private readonly SynchronizedDictionary<long, CandleMessage> _infos = [];
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -42,11 +42,11 @@ public class CandleHolderMessageAdapter(IMessageAdapter innerAdapter) : MessageA
 			}
 		}
 
-		return base.OnSendInMessage(message);
+		return base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message)
 		{
@@ -58,7 +58,7 @@ public class CandleHolderMessageAdapter(IMessageAdapter innerAdapter) : MessageA
 				break;
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	private void ProcessCandle(CandleMessage message)
@@ -68,9 +68,7 @@ public class CandleHolderMessageAdapter(IMessageAdapter innerAdapter) : MessageA
 		if (info == null)
 			return;
 
-		if (info.SecurityId == default)
-			info.SecurityId = message.SecurityId;
-		else
+		if (info.SecurityId != default)
 			message.SecurityId = info.SecurityId;
 
 		if (info.DataType is null)
@@ -82,9 +80,10 @@ public class CandleHolderMessageAdapter(IMessageAdapter innerAdapter) : MessageA
 	/// <summary>
 	/// Create a copy of <see cref="CandleHolderMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new CandleHolderMessageAdapter(InnerAdapter.TypedClone());
+		return new CandleHolderMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 	}
 }

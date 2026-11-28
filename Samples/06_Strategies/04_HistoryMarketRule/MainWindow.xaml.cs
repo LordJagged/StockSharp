@@ -35,7 +35,12 @@ public partial class MainWindow
 		_logManager.Listeners.Add(new GuiLogListener(Monitor));
 	}
 
-	private void Start_Click(object sender, RoutedEventArgs e)
+	private void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
+	private async void Start_Click(object sender, RoutedEventArgs e)
 	{
 		_security = new Security
 		{
@@ -45,7 +50,7 @@ public partial class MainWindow
 		_portfolio = new Portfolio { Name = "test account", BeginValue = 1000000 };
 		var storageRegistry = new StorageRegistry
 		{
-			DefaultDrive = new LocalMarketDataDrive(_pathHistory),
+			DefaultDrive = new LocalMarketDataDrive(Paths.FileSystem, _pathHistory),
 		};
 
 		_connector = new HistoryEmulationConnector(new[] { _security }, new[] { _portfolio })
@@ -78,10 +83,10 @@ public partial class MainWindow
 		//_logManager.Sources.Add(_connector);
 		_logManager.Sources.Add(_strategy);
 
-		_strategy.Start();
+		await _strategy.StartAsync();
 		
 		_connector.Connect();
-		_connector.Start();
+		await _connector.StartAsync();
 	}
 }
 

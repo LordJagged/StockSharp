@@ -13,6 +13,7 @@
 public class OptionsBasketBlackScholesDiagramElement : DiagramElement
 {
 	private readonly DiagramSocket _outputSocket;
+	private readonly UnderlyingAssetCache _underlyings = new();
 
 	private BasketBlackScholes _blackScholes;
 	private Security[] _options;
@@ -50,6 +51,13 @@ public class OptionsBasketBlackScholesDiagramElement : DiagramElement
 	}
 
 	/// <inheritdoc />
+	protected override async ValueTask OnPrepareAsync(CancellationToken cancellationToken)
+	{
+		await base.OnPrepareAsync(cancellationToken);
+		await _underlyings.LoadAsync(Strategy, cancellationToken);
+	}
+
+	/// <inheritdoc />
 	protected override void OnReseted()
 	{
 		base.OnReseted();
@@ -65,13 +73,15 @@ public class OptionsBasketBlackScholesDiagramElement : DiagramElement
 		if (_options is null)
 			return;
 
-		_blackScholes = new BasketBlackScholes(Strategy, Strategy, ServicesRegistry.ExchangeInfoProvider, Strategy);
+		_blackScholes = new BasketBlackScholes(Strategy, Strategy);
 
 		foreach (var option in _options)
 		{
+			var underlying = _underlyings.Get(option);
+
 			var model = UseBlackModel
-				? new Black(option, Strategy, Strategy, _blackScholes.ExchangeInfoProvider)
-				: new BlackScholes(option, Strategy, Strategy, _blackScholes.ExchangeInfoProvider);
+				? new Black(option, underlying, Strategy)
+				: new BlackScholes(option, underlying, Strategy);
 
 			_blackScholes.InnerModels.Add(model);
 		}

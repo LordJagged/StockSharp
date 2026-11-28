@@ -3,7 +3,6 @@ namespace StockSharp.Algo.Storages;
 using IOPath = System.IO.Path;
 
 using Ecng.Reflection;
-using Ecng.Linq;
 
 using StockSharp.Algo.Storages.Binary;
 
@@ -24,7 +23,10 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		private readonly DataType _dataType;
 		private readonly SecurityId _secId;
 		private readonly StorageFormats _format;
-		private readonly SyncObject _cacheSync = new();
+		private readonly Lock _cacheSync = new();
+		private readonly IFileSystem _fileSystem;
+
+		private readonly string _legacyFileNameWithExtension;
 
 		public LocalMarketDataStorageDrive(DataType dataType, SecurityId secId, StorageFormats format, LocalMarketDataDrive drive)
 		{
@@ -32,6 +34,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 			_secId = secId;
 			_format = format;
 			_drive = drive ?? throw new ArgumentNullException(nameof(drive));
+			_fileSystem = drive._fileSystem;
 
 			var fileName = GetFileName(_dataType);
 
@@ -43,7 +46,11 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 			_datesPathObsoleteBin = $"{datesPath}.bin";
 			_datesPathObsoleteTxt = $"{datesPath}.txt";
 
-			_datesDict = new Lazy<CachedSynchronizedOrderedDictionary<DateTime, DateTime>>(() =>
+			// backward compat: Level1 was previously stored as "security.bin"
+			if (dataType == DataType.Level1)
+				_legacyFileNameWithExtension = "security" + GetExtension(_format);
+
+			_datesDict = new(() =>
 			{
 				var retVal = new CachedSynchronizedOrderedDictionary<DateTime, DateTime>();
 
@@ -54,23 +61,24 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 				{
 					dates = index.GetDates(_secId, _dataType, format);
 				}
-				else if (File.Exists(_datesPath))
+				else if (_fileSystem.FileExists(_datesPath))
 				{
 					dates = LoadDates();
 				}
-				else if (File.Exists(_datesPathObsoleteBin))
+				else if (_fileSystem.FileExists(_datesPathObsoleteBin))
 				{
 					dates = LoadDatesObsoleteBin();
 				}
-				else if (File.Exists(_datesPathObsoleteTxt))
+				else if (_fileSystem.FileExists(_datesPathObsoleteTxt))
 				{
 					dates = LoadDatesObsoleteTxt();
 				}
 				else
 				{
-					dates = IOHelper
+					dates = _fileSystem
 						.GetDirectories(_path)
-						.Where(dir => File.Exists(IOPath.Combine(dir, _fileNameWithExtension)))
+						.Where(dir => _fileSystem.FileExists(IOPath.Combine(dir, _fileNameWithExtension))
+							|| (_legacyFileNameWithExtension != null && _fileSystem.FileExists(IOPath.Combine(dir, _legacyFileNameWithExtension))))
 						.Select(dir => GetDate(IOPath.GetFileName(dir)));
 
 					save = true;
@@ -83,26 +91,26 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 					SaveDates(retVal.CachedValues);
 
 				return retVal;
-			}).Track();
+			});
 		}
 
 		private readonly LocalMarketDataDrive _drive;
 		IMarketDataDrive IMarketDataStorageDrive.Drive => _drive;
 
-		ValueTask<IEnumerable<DateTime>> IMarketDataStorageDrive.GetDatesAsync(CancellationToken cancellationToken) => new(DatesDict.CachedValues);
+		IAsyncEnumerable<DateTime> IMarketDataStorageDrive.GetDatesAsync() => DatesDict.CachedValues.ToAsyncEnumerable();
 
-		private readonly Lazy<CachedSynchronizedOrderedDictionary<DateTime, DateTime>> _datesDict;
+		private readonly ResettableLazy<CachedSynchronizedOrderedDictionary<DateTime, DateTime>> _datesDict;
 		private CachedSynchronizedOrderedDictionary<DateTime, DateTime> DatesDict => _datesDict.Value;
 
 		ValueTask IMarketDataStorageDrive.ClearDatesCacheAsync(CancellationToken cancellationToken)
 		{
-			if (Directory.Exists(_path))
+			if (_fileSystem.DirectoryExists(_path))
 			{
-				lock (_cacheSync)
+				using (_cacheSync.EnterScope())
 				{
-					File.Delete(_datesPath);
-					File.Delete(_datesPathObsoleteBin);
-					File.Delete(_datesPathObsoleteTxt);
+					_fileSystem.DeleteFile(_datesPath);
+					_fileSystem.DeleteFile(_datesPathObsoleteBin);
+					_fileSystem.DeleteFile(_datesPathObsoleteTxt);
 				}
 			}
 
@@ -123,24 +131,23 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 
 			var path = GetPath(date, true);
 
-			if (File.Exists(path))
+			if (_fileSystem.FileExists(path))
 			{
-				File.Delete(path);
+				_fileSystem.DeleteFile(path);
 
 				var dir = GetDirectoryName(path);
 
-				if (Directory.EnumerateFiles(dir).IsEmpty())
+				if (_fileSystem.EnumerateFiles(dir, "*").IsEmpty())
 				{
-					lock (_cacheSync)
-						IOHelper.BlockDeleteDir(dir);
+					using (_cacheSync.EnterScope())
+						_fileSystem.DeleteDirectory(dir);
 				}
 			}
 
 			DatesDict.Remove(date);
 			SaveDates(DatesDict.CachedValues);
 			ChangeIndex(date, true);
-
-			_availableDataTypes.Remove(_drive.Path);
+			_drive.ChangeCachedDataType(_format, _dataType, true);
 
 			return default;
 		}
@@ -149,24 +156,15 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		{
 			date = date.UtcKind();
 
-			Directory.CreateDirectory(GetDataPath(date));
+			_fileSystem.CreateDirectory(GetDataPath(date));
 
-			using (var file = new FileStream(GetPath(date, false), FileMode.Create, FileAccess.Write))
+			using (var file = _fileSystem.OpenWrite(GetPath(date, false)))
 				stream.CopyTo(file);
 
 			DatesDict[date] = date;
 			SaveDates(DatesDict.CachedValues);
 			ChangeIndex(date, false);
-
-			lock (_availableDataTypes.SyncRoot)
-			{
-				var tuple = _availableDataTypes.TryGetValue(_drive.Path);
-
-				if (tuple == null || !tuple.Second)
-					return default;
-
-				tuple.First.Add(_dataType);
-			}
+			_drive.ChangeCachedDataType(_format, _dataType, false);
 
 			return default;
 		}
@@ -175,8 +173,8 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		{
 			var path = GetPath(date.UtcKind(), true);
 
-			var stream = File.Exists(path)
-				? File.Open(path, FileMode.Open, readOnly ? FileAccess.Read : FileAccess.ReadWrite, FileShare.Read)
+			var stream = _fileSystem.FileExists(path)
+				? _fileSystem.Open(path, FileMode.Open, readOnly ? FileAccess.Read : FileAccess.ReadWrite, FileShare.Read)
 				: Stream.Null;
 
 			return new(stream);
@@ -186,8 +184,9 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		{
 			try
 			{
-				var reader = new BitArrayReader(File.ReadAllBytes(_datesPath));
-				
+				var bytes = _fileSystem.ReadAllBytes(_datesPath);
+				var reader = new BitArrayReader(bytes);
+
 				// version
 				reader.ReadInt();
 				reader.ReadInt();
@@ -204,7 +203,8 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		{
 			try
 			{
-				return ReadDatesObsolete(File.ReadAllBytes(_datesPathObsoleteBin).To<Stream>());
+				var bytes = _fileSystem.ReadAllBytes(_datesPathObsoleteBin);
+				return ReadDatesObsolete(bytes.To<Stream>());
 			}
 			catch (Exception ex)
 			{
@@ -218,7 +218,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 			{
 				return Do.Invariant(() =>
 				{
-					using var reader = new StreamReader(new FileStream(_datesPathObsoleteTxt, FileMode.Open, FileAccess.Read));
+					using var reader = new StreamReader(_fileSystem.OpenRead(_datesPathObsoleteTxt));
 
 					var dates = new List<DateTime>();
 
@@ -245,12 +245,12 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		{
 			try
 			{
-				if (!Directory.Exists(_path))
+				if (!_fileSystem.DirectoryExists(_path))
 				{
 					if (dates.IsEmpty())
 						return;
 
-					Directory.CreateDirectory(_path);
+					_fileSystem.CreateDirectory(_path);
 				}
 
 				var stream = new MemoryStream();
@@ -263,14 +263,12 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 					WriteDates(writer, dates);
 				}
 
-				stream.Position = 0;
-
-				lock (_cacheSync)
+				using (_cacheSync.EnterScope())
 				{
-					stream.Save(_datesPath);
+					_fileSystem.WriteAllBytes(_datesPath, stream.ToArray());
 
-					File.Delete(_datesPathObsoleteBin);
-					File.Delete(_datesPathObsoleteTxt);
+					_fileSystem.DeleteFile(_datesPathObsoleteBin);
+					_fileSystem.DeleteFile(_datesPathObsoleteTxt);
 				}
 			}
 			catch (UnauthorizedAccessException)
@@ -287,6 +285,15 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		private string GetPath(DateTime date, bool isLoad)
 		{
 			var result = IOPath.Combine(GetDataPath(date), _fileNameWithExtension);
+
+			// backward compat: if loading and new file doesn't exist, try legacy name
+			if (isLoad && _legacyFileNameWithExtension != null && !_fileSystem.FileExists(result))
+			{
+				var legacyPath = IOPath.Combine(GetDataPath(date), _legacyFileNameWithExtension);
+
+				if (_fileSystem.FileExists(legacyPath))
+					result = legacyPath;
+			}
 
 			System.Diagnostics.Debug.WriteLine($"FileAccess ({(isLoad ? "Load" : "Save")}): {result}");
 			return result;
@@ -422,7 +429,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <param name="data">Binary data.</param>
 		public void Load(byte[] data)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				Clear();
 
@@ -506,7 +513,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <param name="stream">Stream.</param>
 		public void Save(Stream stream)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				_lastTimeChanged = null;
 
@@ -593,7 +600,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <param name="remove">Remove date if <see langword="true"/>, otherwise add.</param>
 		public void ChangeDate(SecurityId secId, StorageFormats format, DataType dataType, DateTime date, bool remove)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (remove)
 				{
@@ -630,7 +637,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <returns><see langword="true"/> if index needs to be saved.</returns>
 		public bool NeedSave(TimeSpan diff)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 				return _lastTimeChanged is not null && (DateTime.UtcNow - _lastTimeChanged.Value) >= diff;
 		}
 
@@ -647,7 +654,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <returns>Available data types.</returns>
 		public IEnumerable<DataType> GetAvailableDataTypes(SecurityId securityId, StorageFormats format)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (securityId == default)
 					return [.. this.SelectMany(p => p.Value.TryGetValue(format, out var formatsDict) ? formatsDict.Keys : Enumerable.Empty<DataType>()).Distinct()];
@@ -668,7 +675,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		/// <returns>Available dates sorted in ascending order.</returns>
 		public IEnumerable<DateTime> GetDates(SecurityId securityId, DataType dataType, StorageFormats format)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 			{
 				if (TryGetValue(securityId, out var dict) &&
 					dict.TryGetValue(format, out var dict2) &&
@@ -681,12 +688,13 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 	}
 
 	private readonly SynchronizedDictionary<(SecurityId, DataType, StorageFormats), LocalMarketDataStorageDrive> _drives = [];
+	private readonly IFileSystem _fileSystem;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="LocalMarketDataDrive"/>.
 	/// </summary>
 	public LocalMarketDataDrive()
-		: this(Directory.GetCurrentDirectory())
+		: this(Paths.FileSystem, Directory.GetCurrentDirectory())
 	{
 	}
 
@@ -694,8 +702,20 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 	/// Initializes a new instance of the <see cref="LocalMarketDataDrive"/>.
 	/// </summary>
 	/// <param name="path">The path to the directory with data.</param>
+	[Obsolete("Use IFileSystem overload.")]
 	public LocalMarketDataDrive(string path)
+		: this(Paths.FileSystem, path)
 	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="LocalMarketDataDrive"/>.
+	/// </summary>
+	/// <param name="fileSystem">File system abstraction.</param>
+	/// <param name="path">The path to the directory with data.</param>
+	public LocalMarketDataDrive(IFileSystem fileSystem, string path)
+	{
+		_fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
 		_path = path.ToFullPathIfNeed();
 	}
 
@@ -720,15 +740,83 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 
 	private void ResetDrives()
 	{
-		lock (_drives.SyncRoot)
+		using (_drives.EnterScope())
 			_drives.Values.ForEach(d => d.ResetCache());
 
-		lock (_indexLock)
+		using (_indexLock.EnterScope())
 			_index = null;
+
+		using (_dataTypesSync.EnterScope())
+			_dataTypesCache.Clear();
 	}
 
-	private readonly SyncObject _indexLock = new();
+	private readonly Lock _indexLock = new();
 	private Index _index;
+
+	/// <summary>
+	/// How long the answer to "what does this whole drive hold" is reused before the folders are
+	/// walked again. <see cref="TimeSpan.Zero"/>, the default, walks them on every question.
+	/// </summary>
+	/// <remarks>
+	/// Answering that question means listing every instrument, every day it has and every file in
+	/// those days, which on a large store is millions of directory reads. Set this where the cost
+	/// matters and the store is written by this process alone or by a collector whose data may be
+	/// seen a moment late: what this drive writes itself is folded in at once, and only what another
+	/// process puts into the same folder waits out the period.
+	/// </remarks>
+	public TimeSpan AvailableDataTypesCachePeriod { get; set; }
+
+	private readonly Lock _dataTypesSync = new();
+	private readonly Dictionary<StorageFormats, (DataType[] types, DateTime readAt)> _dataTypesCache = [];
+
+	private DataType[] TryGetCachedDataTypes(StorageFormats format)
+	{
+		var period = AvailableDataTypesCachePeriod;
+
+		if (period <= TimeSpan.Zero)
+			return null;
+
+		using (_dataTypesSync.EnterScope())
+		{
+			return _dataTypesCache.TryGetValue(format, out var cached) && (DateTime.UtcNow - cached.readAt) <= period
+				? cached.types
+				: null;
+		}
+	}
+
+	private DataType[] SetCachedDataTypes(StorageFormats format, DataType[] types)
+	{
+		if (AvailableDataTypesCachePeriod > TimeSpan.Zero)
+		{
+			using (_dataTypesSync.EnterScope())
+				_dataTypesCache[format] = (types, DateTime.UtcNow);
+		}
+
+		return types;
+	}
+
+	/// <summary>
+	/// A day written for a data type proves the drive holds it, and the held answer can be told so
+	/// without walking the folders again. A day removed may have been the last of its type, and only
+	/// a fresh walk can tell, so the answer is given up instead. The read time is kept as it was: a
+	/// type added here says nothing new about the rest of the drive.
+	/// </summary>
+	private void ChangeCachedDataType(StorageFormats format, DataType dataType, bool remove)
+	{
+		using (_dataTypesSync.EnterScope())
+		{
+			if (remove)
+			{
+				_dataTypesCache.Remove(format);
+				return;
+			}
+
+			if (!_dataTypesCache.TryGetValue(format, out var cached) || cached.types.Contains(dataType))
+				return;
+
+			_dataTypesCache[format] = ([.. cached.types, dataType], cached.readAt);
+		}
+	}
 
 	private string IndexFullPath => IOPath.Combine(Path, "index.bin");
 
@@ -739,27 +827,28 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		if (index is not null)
 			return true;
 
-		lock (_indexLock)
+		using (_indexLock.EnterScope())
 		{
 			index = _index;
 
 			if (index is not null)
 				return true;
 
-			if (!File.Exists(IndexFullPath))
+			if (!_fileSystem.FileExists(IndexFullPath))
 				return false;
 
 			try
 			{
 				index = [];
-				index.Load(File.ReadAllBytes(IndexFullPath));
+				var indexBytes = _fileSystem.ReadAllBytes(IndexFullPath);
+				index.Load(indexBytes);
 
 				_index = index;
 			}
 			catch
 			{
 				index = null;
-				File.Delete(IndexFullPath);
+				_fileSystem.DeleteFile(IndexFullPath);
 			}
 
 			return index is not null;
@@ -771,56 +860,65 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 	/// </summary>
 	[Obsolete("Use GetAvailableSecuritiesAsync instead.")]
 	public IEnumerable<SecurityId> AvailableSecurities
-		=> AsyncHelper.Run(() => GetAvailableSecuritiesAsync(default).ToArrayAsync2(default));
+		=> GetAvailableSecuritiesAsync().ToBlockingEnumerable(default);
 
 	/// <inheritdoc />
-	public override async IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync([EnumeratorCancellation]CancellationToken cancellationToken)
+	public override IAsyncEnumerable<SecurityId> GetAvailableSecuritiesAsync()
 	{
-		if (TryGetIndex(out var index))
+		async IAsyncEnumerable<SecurityId> Impl([EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
-			foreach (var secId in index.AvailableSecurities)
+			var returned = new HashSet<SecurityId>();
+
+			if (TryGetIndex(out var index))
+			{
+				foreach (var secId in index.AvailableSecurities)
+				{
+					cancellationToken.ThrowIfCancellationRequested();
+
+					if (returned.Add(secId))
+						yield return secId;
+				}
+			}
+
+			var idGenerator = new SecurityIdGenerator();
+
+			var path = Path;
+
+			if (!_fileSystem.DirectoryExists(path))
+				yield break;
+
+			var secIds = _fileSystem.EnumerateDirectories(path)
+				.SelectMany(d => _fileSystem.EnumerateDirectories(d))
+				.Select(IOPath.GetFileName)
+				.Select(StorageHelper.FolderNameToSecurityId)
+				.Select(n => idGenerator.Split(n, true))
+				.Where(t => t != default);
+
+			foreach (var secId in secIds)
 			{
 				cancellationToken.ThrowIfCancellationRequested();
-				yield return secId;
+
+				if (returned.Add(secId))
+					yield return secId;
 			}
 		}
 
-		var idGenerator = new SecurityIdGenerator();
-
-		var path = Path;
-
-		if (!Directory.Exists(path))
-			yield break;
-
-		var secIds = (await IOHelper.GetDirectoriesAsync(path, cancellationToken: cancellationToken))
-			.SelectMany(Directory.EnumerateDirectories)
-			.Select(IOPath.GetFileName)
-			.Select(StorageHelper.FolderNameToSecurityId)
-			.Select(n => idGenerator.Split(n, true))
-			.Where(t => t != default);
-
-		foreach (var secId in secIds)
-		{
-			cancellationToken.ThrowIfCancellationRequested();
-			yield return secId;
-		}
+		return Impl();
 	}
 
-	private static readonly SynchronizedDictionary<string, RefPair<HashSet<DataType>, bool>> _availableDataTypes = new(StringComparer.InvariantCultureIgnoreCase);
-
 	/// <inheritdoc />
-	public override ValueTask<IEnumerable<DataType>> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format, CancellationToken cancellationToken)
+	public override IAsyncEnumerable<DataType> GetAvailableDataTypesAsync(SecurityId securityId, StorageFormats format)
 	{
 		if (TryGetIndex(out var index))
-			return new(index.GetAvailableDataTypes(securityId, format));
+			return index.GetAvailableDataTypes(securityId, format).ToAsyncEnumerable();
 
 		var ext = GetExtension(format);
 
 		IEnumerable<DataType> GetDataTypes(string secPath)
 		{
-			return IOHelper
+			return _fileSystem
 					.GetDirectories(secPath)
-					.SelectMany(dateDir => Directory.GetFiles(dateDir, "*" + ext))
+					.SelectMany(dateDir => _fileSystem.EnumerateFiles(dateDir, "*" + ext))
 					.Select(IOPath.GetFileNameWithoutExtension)
 					.Distinct()
 					.Select(GetDataType)
@@ -837,30 +935,24 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 
 		if (securityId == default)
 		{
-			lock (_availableDataTypes.SyncRoot)
-			{
-				var tuple = _availableDataTypes.SafeAdd(Path, key => RefTuple.Create(new HashSet<DataType>(), false));
+			if (TryGetCachedDataTypes(format) is DataType[] cached)
+				return cached.ToAsyncEnumerable();
 
-				if (!tuple.Second)
-				{
-					if (Directory.Exists(Path))
-					{
-						tuple.First.AddRange(Directory
-							.EnumerateDirectories(Path)
-							.SelectMany(Directory.EnumerateDirectories)
-							.SelectMany(GetDataTypes));
-					}
+			if (!_fileSystem.DirectoryExists(Path))
+				return AsyncEnumerable.Empty<DataType>();
 
-					tuple.Second = true;
-				}
-
-				return new([.. tuple.First]);
-			}
+			// Walked into an array rather than handed over lazily: the caller enumerates the answer
+			// more than once, and each pass would walk the whole drive again.
+			return SetCachedDataTypes(format, [.. _fileSystem
+				.EnumerateDirectories(Path)
+				.SelectMany(d => _fileSystem.EnumerateDirectories(d))
+				.SelectMany(GetDataTypes)
+				.Distinct()]).ToAsyncEnumerable();
 		}
 
 		var s = GetSecurityPath(securityId);
 
-		return new(Directory.Exists(s) ? GetDataTypes(s) : []);
+		return _fileSystem.DirectoryExists(s) ? GetDataTypes(s).ToAsyncEnumerable() : AsyncEnumerable.Empty<DataType>();
 	}
 
 	/// <inheritdoc />
@@ -879,14 +971,14 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 	/// <inheritdoc />
 	public override ValueTask VerifyAsync(CancellationToken cancellationToken)
 	{
-		if (!Directory.Exists(Path))
+		if (!_fileSystem.DirectoryExists(Path))
 			throw new InvalidOperationException(LocalizedStrings.DirectoryNotExist.Put(Path));
 
 		return default;
 	}
 
 	/// <inheritdoc />
-	public override async IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider, [EnumeratorCancellation]CancellationToken cancellationToken)
+	public override IAsyncEnumerable<SecurityMessage> LookupSecuritiesAsync(SecurityLookupMessage criteria, ISecurityProvider securityProvider)
 	{
 		if (criteria == null)
 			throw new ArgumentNullException(nameof(criteria));
@@ -894,77 +986,76 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		if (securityProvider == null)
 			throw new ArgumentNullException(nameof(securityProvider));
 
-		var securityPaths = new List<string>();
-
-		foreach (var letterDir in IOHelper.GetDirectories(Path))
+		async IAsyncEnumerable<SecurityMessage> Impl([EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
-			cancellationToken.ThrowIfCancellationRequested();
+			var securityPaths = new List<string>();
 
-			var name = IOPath.GetFileName(letterDir);
-
-			if (name == null || name.Length != 1)
-				continue;
-
-			securityPaths.AddRange(IOHelper.GetDirectories(letterDir));
-		}
-
-		cancellationToken.ThrowIfCancellationRequested();
-
-		var existingIds = new HashSet<string>(StringComparer.InvariantCultureIgnoreCase);
-
-		await foreach (var s in securityProvider.LookupAllAsync(cancellationToken).WithEnforcedCancellation(cancellationToken))
-		{
-			existingIds.Add(s.Id);
-		}
-
-		foreach (var securityPath in securityPaths)
-		{
-			cancellationToken.ThrowIfCancellationRequested();
-
-			var securityId = IOPath.GetFileName(securityPath).FolderNameToSecurityId();
-
-			if (existingIds.Contains(securityId))
-				continue;
-
-			var firstDataFile =
-				Directory.EnumerateDirectories(securityPath)
-					.SelectMany(d => Directory.EnumerateFiles(d, "*.bin")
-						.Concat(Directory.EnumerateFiles(d, "*.csv"))
-						.OrderBy(f => IOPath.GetExtension(f).EqualsIgnoreCase(".bin") ? 0 : 1))
-					.FirstOrDefault();
-
-			if (firstDataFile == null)
-				continue;
-
-			var id = securityId.ToSecurityId();
-
-			decimal priceStep;
-
-			if (IOPath.GetExtension(firstDataFile).EqualsIgnoreCase(".bin"))
+			foreach (var letterDir in _fileSystem.GetDirectories(Path))
 			{
-				try
-				{
-					var fileBytes = await File.ReadAllBytesAsync(firstDataFile, cancellationToken).NoWait();
-					priceStep = fileBytes.AsSpan().Slice(6, 16).ToArray().To<decimal>();
-				}
-				catch (Exception ex)
-				{
-					throw new InvalidOperationException(LocalizedStrings.FileWrongFormat.Put(firstDataFile), ex);
-				}
+				var name = IOPath.GetFileName(letterDir);
+
+				if (name == null || name.Length != 1)
+					continue;
+
+				securityPaths.AddRange(_fileSystem.GetDirectories(letterDir));
 			}
-			else
-				priceStep = 0.01m;
 
-			var security = new SecurityMessage
+			var existingIds = new HashSet<string>(StringComparer.InvariantCultureIgnoreCase);
+
+			await foreach (var s in securityProvider.LookupAllAsync().WithEnforcedCancellation(cancellationToken))
 			{
-				SecurityId = securityId.ToSecurityId(),
-				PriceStep = priceStep,
-				Name = id.SecurityCode,
-			};
+				existingIds.Add(s.Id);
+			}
 
-			if (security.IsMatch(criteria))
-				yield return security;
+			foreach (var securityPath in securityPaths)
+			{
+				var securityId = IOPath.GetFileName(securityPath).FolderNameToSecurityId();
+
+				if (existingIds.Contains(securityId))
+					continue;
+
+				var firstDataFile =
+					_fileSystem.EnumerateDirectories(securityPath)
+						.SelectMany(d => _fileSystem.EnumerateFiles(d, "*.bin")
+							.Concat(_fileSystem.EnumerateFiles(d, "*.csv"))
+							.OrderBy(f => IOPath.GetExtension(f).EqualsIgnoreCase(".bin") ? 0 : 1))
+						.FirstOrDefault();
+
+				if (firstDataFile == null)
+					continue;
+
+				var id = securityId.ToSecurityId();
+
+				decimal priceStep;
+
+				if (IOPath.GetExtension(firstDataFile).EqualsIgnoreCase(".bin"))
+				{
+					try
+					{
+						var fileBytes = await _fileSystem.ReadAllBytesAsync(firstDataFile, cancellationToken);
+						priceStep = fileBytes.AsSpan().Slice(6, 16).ToArray().To<decimal>();
+					}
+					catch (Exception ex)
+					{
+						throw new InvalidOperationException(LocalizedStrings.FileWrongFormat.Put(firstDataFile), ex);
+					}
+				}
+				else
+					priceStep = 0.01m;
+
+				var security = new SecurityMessage
+				{
+					SecurityId = securityId.ToSecurityId(),
+					PriceStep = priceStep,
+					Name = id.SecurityCode,
+				};
+
+				if (security.IsMatch(criteria))
+					yield return security;
+			}
 		}
+
+		return Impl();
 	}
 
 	/// <summary>
@@ -1072,11 +1163,11 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 		var formats = Enumerator.GetValues<StorageFormats>().ToArray();
 		var path = Path;
 
-		if (Directory.Exists(path))
+		if (_fileSystem.DirectoryExists(path))
 		{
-			var secPaths = Directory
+			var secPaths = _fileSystem
 				.EnumerateDirectories(path)
-				.SelectMany(Directory.EnumerateDirectories)
+				.SelectMany(d => _fileSystem.EnumerateDirectories(d))
 				.ToArray();
 
 			for (var i = 0; i < secPaths.Length; i++)
@@ -1099,8 +1190,8 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 					cancellationToken.ThrowIfCancellationRequested();
 
 					var ext = GetExtension(format);
-					
-					var dates = IOHelper
+
+					var dates = _fileSystem
 						.GetDirectories(secPath)
 						.ToDictionary(
 							dateDir => GetDate(IOPath.GetFileName(dateDir)),
@@ -1108,8 +1199,8 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 							{
 								cancellationToken.ThrowIfCancellationRequested();
 
-								return Directory
-									.GetFiles(dateDir, "*" + ext)
+								return _fileSystem
+									.EnumerateFiles(dateDir, "*" + ext)
 									.Select(IOPath.GetFileNameWithoutExtension)
 									.Select(GetDataType)
 									.WhereNotNull()
@@ -1137,7 +1228,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 			}
 		}
 
-		lock (_indexLock)
+		using (_indexLock.EnterScope())
 			_index = index;
 
 		SaveIndex(index);
@@ -1156,7 +1247,7 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 	{
 		Index index;
 
-		lock (_indexLock)
+		using (_indexLock.EnterScope())
 			index = _index;
 
 		if (index?.NeedSave(diff) != true)
@@ -1175,7 +1266,24 @@ public class LocalMarketDataDrive : BaseMarketDataDrive
 
 		stream.Position = 0;
 
-		lock (_indexLock)
-			stream.Save(IndexFullPath);
+		using (_indexLock.EnterScope())
+		using (var file = _fileSystem.OpenWrite(IndexFullPath))
+			stream.CopyTo(file);
+	}
+
+	/// <inheritdoc />
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
+	{
+		await base.LoadAsync(storage, cancellationToken);
+
+		AvailableDataTypesCachePeriod = storage.GetValue(nameof(AvailableDataTypesCachePeriod), AvailableDataTypesCachePeriod);
+	}
+
+	/// <inheritdoc />
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
+	{
+		await base.SaveAsync(storage, cancellationToken);
+
+		storage.SetValue(nameof(AvailableDataTypesCachePeriod), AvailableDataTypesCachePeriod);
 	}
 }

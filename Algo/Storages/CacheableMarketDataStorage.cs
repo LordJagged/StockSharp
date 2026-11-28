@@ -14,17 +14,53 @@ public class CacheableMarketDataStorage(IMarketDataStorage underlying, MarketDat
 	private readonly MarketDataStorageCache _cache = cache ?? throw new ArgumentNullException(nameof(cache));
 
 	IMarketDataSerializer IMarketDataStorage.Serializer => _underlying.Serializer;
-	ValueTask<IEnumerable<DateTime>> IMarketDataStorage.GetDatesAsync(CancellationToken cancellationToken) => _underlying.GetDatesAsync(cancellationToken);
+	IAsyncEnumerable<DateTime> IMarketDataStorage.GetDatesAsync() => _underlying.GetDatesAsync();
 	DataType IMarketDataStorage.DataType => _underlying.DataType;
 	SecurityId IMarketDataStorage.SecurityId => _underlying.SecurityId;
 	IMarketDataStorageDrive IMarketDataStorage.Drive => _underlying.Drive;
 	bool IMarketDataStorage.AppendOnlyNew { get => _underlying.AppendOnlyNew; set => _underlying.AppendOnlyNew = value; }
 
-	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date, CancellationToken cancellationToken)
-		=> _cache.GetMessagesAsync(_underlying.SecurityId, _underlying.DataType, date, _underlying.LoadAsync, cancellationToken);
+	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date)
+		=> _cache.GetMessagesAsync(_underlying.SecurityId, _underlying.DataType, date, _underlying.LoadAsync);
 
-	ValueTask<int> IMarketDataStorage.SaveAsync(IEnumerable<Message> data, CancellationToken cancellationToken) => _underlying.SaveAsync(data, cancellationToken);
-	ValueTask IMarketDataStorage.DeleteAsync(IEnumerable<Message> data, CancellationToken cancellationToken) => _underlying.DeleteAsync(data, cancellationToken);
-	ValueTask IMarketDataStorage.DeleteAsync(DateTime date, CancellationToken cancellationToken) => _underlying.DeleteAsync(date, cancellationToken);
+	async ValueTask<int> IMarketDataStorage.SaveAsync(IEnumerable<Message> data, CancellationToken cancellationToken)
+	{
+		var list = data as IList<Message> ?? [.. data];
+
+		var result = await _underlying.SaveAsync(list, cancellationToken);
+
+		var dates = list
+			.OfType<IServerTimeMessage>()
+			.Select(m => m.ServerTime.Date)
+			.Distinct();
+
+		foreach (var date in dates)
+			_cache.Invalidate(_underlying.SecurityId, _underlying.DataType, date);
+
+		return result;
+	}
+
+	async ValueTask IMarketDataStorage.DeleteAsync(IEnumerable<Message> data, CancellationToken cancellationToken)
+	{
+		var list = data as IList<Message> ?? [.. data];
+
+		await _underlying.DeleteAsync(list, cancellationToken);
+
+		var dates = list
+			.OfType<IServerTimeMessage>()
+			.Select(m => m.ServerTime.Date)
+			.Distinct();
+
+		foreach (var date in dates)
+			_cache.Invalidate(_underlying.SecurityId, _underlying.DataType, date);
+	}
+
+	async ValueTask IMarketDataStorage.DeleteAsync(DateTime date, CancellationToken cancellationToken)
+	{
+		await _underlying.DeleteAsync(date, cancellationToken);
+
+		_cache.Invalidate(_underlying.SecurityId, _underlying.DataType, date);
+	}
+
 	ValueTask<IMarketDataMetaInfo> IMarketDataStorage.GetMetaInfoAsync(DateTime date, CancellationToken cancellationToken) => _underlying.GetMetaInfoAsync(date, cancellationToken);
 }

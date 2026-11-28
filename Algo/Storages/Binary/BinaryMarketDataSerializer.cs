@@ -41,6 +41,8 @@ static class MarketDataVersions
 	public static readonly Version Version68 = new(6, 8);
 	public static readonly Version Version69 = new(6, 9);
 	public static readonly Version Version70 = new(7, 0);
+	public static readonly Version Version71 = new(7, 1);
+	public static readonly Version Version72 = new(7, 2);
 }
 
 abstract class BinaryMetaInfo : MetaInfo
@@ -150,7 +152,7 @@ abstract class BinaryMetaInfo : MetaInfo
 		stream.WriteEx((short)0);
 	}
 
-	public override void Read(Stream stream)
+	public override ValueTask ReadAsync(Stream stream, CancellationToken cancellationToken)
 	{
 		Version = new Version(stream.ReadByte(), stream.ReadByte());
 		Count = stream.Read<int>();
@@ -165,7 +167,7 @@ abstract class BinaryMetaInfo : MetaInfo
 		LastTime = stream.Read<DateTime>().UtcKind();
 
 		if (Version < MarketDataVersions.Version40)
-			return;
+			return default;
 
 		LocalOffset = stream.Read<TimeSpan>();
 
@@ -175,6 +177,8 @@ abstract class BinaryMetaInfo : MetaInfo
 		// здесь можно будет читать доп информацию из потока
 
 		stream.Position += extInfoSize;
+
+		return default;
 	}
 
 	protected void WriteFractionalPrice(Stream stream)
@@ -360,43 +364,39 @@ abstract class BinaryMetaInfo : MetaInfo
 abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSerializer<TData>
 	where TMetaInfo : BinaryMetaInfo
 {
-	public class MarketDataEnumerator(BinaryMarketDataSerializer<TData, TMetaInfo> serializer, BitArrayReader reader, TMetaInfo metaInfo) : SimpleEnumerator<TData>
+	public class MarketDataEnumerator(BinaryMarketDataSerializer<TData, TMetaInfo> serializer, BitArrayReader reader, TMetaInfo metaInfo) : IAsyncEnumerable<TData>, IAsyncEnumerator<TData>
 	{
 		private readonly TMetaInfo _originalMetaInfo = metaInfo ?? throw new ArgumentNullException(nameof(metaInfo));
+		private readonly BinaryMarketDataSerializer<TData, TMetaInfo> _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
 
 		public BitArrayReader Reader { get; } = reader ?? throw new ArgumentNullException(nameof(reader));
-
 		public TMetaInfo MetaInfo { get; private set; }
 
-		public BinaryMarketDataSerializer<TData, TMetaInfo> Serializer { get; } = serializer ?? throw new ArgumentNullException(nameof(serializer));
-
-		public int Index { get; private set; } = -1;
-
-		public int PartSize { get; private set; }
+		private int _index = -1;
+		private int _partSize;
 
 		public TData Previous { get; private set; }
+		public TData Current { get; private set; }
 
-		public TData Delta { get; internal set; }
-
-		public override bool MoveNext()
+		ValueTask<bool> IAsyncEnumerator<TData>.MoveNextAsync()
 		{
-			if (Index < 0) // enumerator стоит перед первой записью
+			if (_index < 0) // enumerator стоит перед первой записью
 			{
-				MetaInfo = (TMetaInfo)((IMarketDataSerializer)Serializer).CreateMetaInfo(_originalMetaInfo.Date);
+				MetaInfo = (TMetaInfo)((IMarketDataSerializer)_serializer).CreateMetaInfo(_originalMetaInfo.Date);
 				MetaInfo.CopyFrom(_originalMetaInfo);
-				Index = 0;
+				_index = 0;
 			}
 
-			if (Index >= MetaInfo.Count)
-				return false;
+			if (_index >= MetaInfo.Count)
+				return new(false);
 
-			if (Index == PartSize)
-				PartSize += Reader.ReadInt();
+			if (_index == _partSize)
+				_partSize += Reader.ReadInt();
 
-			Current = Serializer.MoveNext(this);
+			Current = _serializer.MoveNext(this);
 			Previous = Current;
 
-			if (Index == (PartSize - 1))
+			if (_index == (_partSize - 1))
 			{
 				//Reader.AlignReader();
 				if ((Reader.Offset % 8) != 0)
@@ -406,21 +406,27 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 				}
 			}
 
-			Index++;
+			_index++;
 
-			return true;
+			return new(true);
 		}
 
-		public override void Reset()
+		ValueTask IAsyncDisposable.DisposeAsync()
 		{
-			Index = -1;
+			_index = -1;
 			MetaInfo = null;
 			Previous = Current = default;
-			PartSize = 0;
+			_partSize = 0;
 
 			if (Reader != null)
 				Reader.Offset = 0;
+
+			GC.SuppressFinalize(this);
+
+			return default;
 		}
+
+		IAsyncEnumerator<TData> IAsyncEnumerable<TData>.GetAsyncEnumerator(CancellationToken cancellationToken) => this;
 	}
 
 	protected BinaryMarketDataSerializer(SecurityId securityId, DataType dataType, int dataSize, Version version, IExchangeInfoProvider exchangeInfoProvider)
@@ -453,15 +459,8 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 		return info;
 	}
 
-	void IMarketDataSerializer.Serialize(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo)
-	{
-		Serialize(stream, data.Cast<TData>(), metaInfo);
-	}
-
-	IEnumerable IMarketDataSerializer.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
-	{
-		return Deserialize(stream, metaInfo);
-	}
+	ValueTask IMarketDataSerializer.SerializeAsync(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
+		=> SerializeAsync(stream, data.Cast<TData>(), metaInfo, cancellationToken);
 
 	private void CheckVersion(TMetaInfo metaInfo, string operation)
 	{
@@ -474,21 +473,23 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 		throw new InvalidOperationException(LocalizedStrings.StorageVersionNewerKey.Put(name, metaInfo.Version, Version));
 	}
 
-	public void Serialize(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo)
+	public ValueTask SerializeAsync(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
 		var typedInfo = (TMetaInfo)metaInfo;
 		CheckVersion(typedInfo, "Save");
 
 		using var writer = new BitArrayWriter(stream);
 		OnSave(writer, data, typedInfo);
+
+		return default;
 	}
 
-	public IEnumerable<TData> Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
+	public IAsyncEnumerable<TData> DeserializeAsync(Stream stream, IMarketDataMetaInfo metaInfo)
 	{
 		var typedInfo = (TMetaInfo)metaInfo;
 		CheckVersion(typedInfo, "Load");
 
-		return new SimpleEnumerable<TData>(() => new MarketDataEnumerator(this, new BitArrayReader(stream), typedInfo));
+		return new MarketDataEnumerator(this, new BitArrayReader(stream), typedInfo);
 	}
 
 	protected abstract void OnSave(BitArrayWriter writer, IEnumerable<TData> data, TMetaInfo metaInfo);

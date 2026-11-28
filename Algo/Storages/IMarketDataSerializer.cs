@@ -28,15 +28,8 @@ public interface IMarketDataSerializer
 	/// <param name="stream">Data stream.</param>
 	/// <param name="data">Data.</param>
 	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	void Serialize(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo);
-
-	/// <summary>
-	/// To load data from the stream.
-	/// </summary>
-	/// <param name="stream">Data stream.</param>
-	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	/// <returns>Data.</returns>
-	IEnumerable Deserialize(Stream stream, IMarketDataMetaInfo metaInfo);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask SerializeAsync(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -51,7 +44,8 @@ public interface IMarketDataSerializer<TData> : IMarketDataSerializer
 	/// <param name="stream">Data stream.</param>
 	/// <param name="data">Data.</param>
 	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	void Serialize(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask SerializeAsync(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// To load data from the stream.
@@ -59,5 +53,5 @@ public interface IMarketDataSerializer<TData> : IMarketDataSerializer
 	/// <param name="stream">The stream.</param>
 	/// <param name="metaInfo">Meta-information on data for one day.</param>
 	/// <returns>Data.</returns>
-	new IEnumerable<TData> Deserialize(Stream stream, IMarketDataMetaInfo metaInfo);
+	IAsyncEnumerable<TData> DeserializeAsync(Stream stream, IMarketDataMetaInfo metaInfo);
 }

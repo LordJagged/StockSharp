@@ -18,7 +18,7 @@ using StockSharp.Algo;
 using StockSharp.Algo.Commissions;
 using StockSharp.Algo.Storages;
 using StockSharp.Algo.Testing;
-using StockSharp.Algo.Strategies;
+using StockSharp.Algo.Testing.Generation;
 using StockSharp.BusinessEntities;
 using StockSharp.Messages;
 using StockSharp.Charting;
@@ -233,12 +233,17 @@ public partial class MainWindow
 		};
 	}
 
-	private void StartBtnClick(object sender, RoutedEventArgs e)
+	private void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
+	private async void StartBtnClick(object sender, RoutedEventArgs e)
 	{
 		if (_connectors.Count > 0)
 		{
 			foreach (var connector in _connectors.Cache)
-				connector.Start();
+				await connector.StartAsync();
 
 			return;
 		}
@@ -272,7 +277,7 @@ public partial class MainWindow
 		var storageRegistry = new StorageRegistry
 		{
 			// set historical path
-			DefaultDrive = new LocalMarketDataDrive(HistoryPath.Folder)
+			DefaultDrive = new LocalMarketDataDrive(Paths.FileSystem, HistoryPath.Folder)
 		};
 
 		var startTime = ((DateTime)From.EditValue).UtcKind();
@@ -435,7 +440,7 @@ public partial class MainWindow
 					return;
 
 				// fill level1 values
-				connector.EmulationAdapter.SendInMessage(level1Info);
+				_ = connector.EmulationAdapter.SendInMessageAsync(level1Info, default);
 
 				if (emulationInfo.UseMarketDepth)
 				{
@@ -518,11 +523,11 @@ public partial class MainWindow
 
 			connector.ProgressChanged += steps => this.GuiAsync(() => progressBar.Value = steps);
 
-			connector.StateChanged2 += state =>
+			connector.StateChanged2 += async state =>
 			{
 				if (state == ChannelStates.Stopped)
 				{
-					strategy.Stop();
+					await strategy.StopAsync();
 
 					SetIsChartEnabled(chart, false);
 
@@ -539,7 +544,8 @@ public partial class MainWindow
 						if (connector.IsFinished)
 						{
 							progressBar.Value = progressBar.Maximum;
-							MessageBox.Show(this, LocalizedStrings.CompletedIn.Put(DateTime.UtcNow - _startEmulationTime), title);
+							var msg = LocalizedStrings.CompletedIn.Put(DateTime.UtcNow - _startEmulationTime);
+							MessageBox.Show(this, msg, title);
 						}
 						else
 							MessageBox.Show(this, LocalizedStrings.Cancelled, title);
@@ -571,7 +577,7 @@ public partial class MainWindow
 			//}
 
 			// start strategy before emulation started
-			strategy.Start();
+			await strategy.StartAsync();
 
 			_connectors.Add(connector);
 
@@ -587,7 +593,7 @@ public partial class MainWindow
 			connector.Connect();
 
 			// start historical data loading when connection established successfully and all data subscribed
-			connector.Start();
+			await connector.StartAsync();
 		}
 
 		TabControl.Items.Cast<TabItem>().First(i => i.Visibility == Visibility.Visible).IsSelected = true;
@@ -609,11 +615,11 @@ public partial class MainWindow
 		}
 	}
 
-	private void PauseBtnClick(object sender, RoutedEventArgs e)
+	private async void PauseBtnClick(object sender, RoutedEventArgs e)
 	{
 		foreach (var connector in _connectors.Cache)
 		{
-			connector.Suspend();
+			await connector.SuspendAsync();
 		}
 	}
 

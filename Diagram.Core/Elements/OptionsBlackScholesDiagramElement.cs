@@ -13,6 +13,7 @@
 public class OptionsBlackScholesDiagramElement : DiagramElement
 {
 	private readonly DiagramSocket _outputSocket;
+	private readonly UnderlyingAssetCache _underlyings = new();
 
 	private IBlackScholes _model;
 
@@ -49,9 +50,27 @@ public class OptionsBlackScholesDiagramElement : DiagramElement
 
 	private void ProcessStrike(DiagramSocketValue value)
 	{
-		_model ??= new BlackScholes(value.GetValue<Security>(), Strategy, Strategy, ServicesRegistry.ExchangeInfoProvider);
+		var option = value.GetValue<Security>();
+		if (option == null)
+			return;
+
+		if (_model == null)
+		{
+			var underlying = _underlyings.Get(option);
+
+			_model = UseBlackModel
+				? new Black(option, underlying, Strategy)
+				: new BlackScholes(option, underlying, Strategy);
+		}
 
 		RaiseProcessOutput(_outputSocket, value.Time, _model, value);
+	}
+
+	/// <inheritdoc />
+	protected override async ValueTask OnPrepareAsync(CancellationToken cancellationToken)
+	{
+		await base.OnPrepareAsync(cancellationToken);
+		await _underlyings.LoadAsync(Strategy, cancellationToken);
 	}
 
 	/// <inheritdoc />

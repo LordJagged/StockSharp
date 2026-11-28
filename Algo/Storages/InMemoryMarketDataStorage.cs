@@ -1,64 +1,40 @@
 namespace StockSharp.Algo.Storages;
 
-using Ecng.Linq;
-
 /// <summary>
 /// The storage, generating data in the process of operation.
 /// </summary>
 /// <typeparam name="T">Data type.</typeparam>
-public sealed class InMemoryMarketDataStorage<T> : IMarketDataStorage<T>
+/// <remarks>
+/// Initializes a new instance of the <see cref="InMemoryMarketDataStorage{T}"/>.
+/// </remarks>
+/// <param name="securityId">Security ID.</param>
+/// <param name="dataType">Data type.</param>
+/// <param name="getData">Handler for retrieving in-memory data.</param>
+public sealed class InMemoryMarketDataStorage<T>(SecurityId securityId, DataType dataType, Func<DateTime, IAsyncEnumerable<T>> getData) : IMarketDataStorage<T>
 	where T : Message
 {
-	private readonly Func<DateTime, IEnumerable<T>> _getData;
+	private readonly Func<DateTime, IAsyncEnumerable<T>> _getData = getData ?? throw new ArgumentNullException(nameof(getData));
 
-	/// <summary>
-	/// Initializes a new instance of the <see cref="InMemoryMarketDataStorage{T}"/>.
-	/// </summary>
-	/// <param name="securityId">Security ID.</param>
-	/// <param name="arg">The additional argument, associated with data. For example, candle arg.</param>
-	/// <param name="getData">Handler for retrieving in-memory data.</param>
-	/// <param name="dataType">Data type.</param>
-	public InMemoryMarketDataStorage(SecurityId securityId, object arg, Func<DateTime, IEnumerable<Message>> getData, Type dataType = null)
-		: this(securityId, arg, d => getData(d).Cast<T>(), dataType)
-	{
-		if (getData == null)
-			throw new ArgumentNullException(nameof(getData));
-	}
+	IAsyncEnumerable<DateTime> IMarketDataStorage.GetDatesAsync() => throw new NotSupportedException();
 
-	/// <summary>
-	/// Initializes a new instance of the <see cref="InMemoryMarketDataStorage{T}"/>.
-	/// </summary>
-	/// <param name="securityId">Security ID.</param>
-	/// <param name="arg">The additional argument, associated with data. For example, candle arg.</param>
-	/// <param name="getData">Handler for retrieving in-memory data.</param>
-	/// <param name="dataType">Data type.</param>
-	public InMemoryMarketDataStorage(SecurityId securityId, object arg, Func<DateTime, IEnumerable<T>> getData, Type dataType = null)
-	{
-		_securityId = securityId;
-		_getData = getData ?? throw new ArgumentNullException(nameof(getData));
-		_dataType = DataType.Create(dataType ?? typeof(T), arg);
-	}
-
-	ValueTask<IEnumerable<DateTime>> IMarketDataStorage.GetDatesAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
-
-	private readonly SecurityId _securityId;
+	private readonly SecurityId _securityId = securityId;
 	SecurityId IMarketDataStorage.SecurityId => _securityId;
 
 	IMarketDataStorageDrive IMarketDataStorage.Drive => throw new NotSupportedException();
 
 	bool IMarketDataStorage.AppendOnlyNew { get; set; }
 
-	private readonly DataType _dataType;
+	private readonly DataType _dataType = dataType ?? throw new ArgumentNullException(nameof(dataType));
 	DataType IMarketDataStorage.DataType => _dataType;
 
 	IMarketDataSerializer IMarketDataStorage.Serializer => ((IMarketDataStorage<T>)this).Serializer;
 	IMarketDataSerializer<T> IMarketDataStorage<T>.Serializer => throw new NotSupportedException();
 
 	/// <inheritdoc />
-	public IAsyncEnumerable<T> LoadAsync(DateTime date, CancellationToken cancellationToken)
-		=> _getData(date).ToAsyncEnumerable2(cancellationToken);
+	public IAsyncEnumerable<T> LoadAsync(DateTime date)
+		=> _getData(date);
 
-	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date, CancellationToken cancellationToken) => LoadAsync(date, cancellationToken);
+	IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date) => LoadAsync(date);
 
 	ValueTask<IMarketDataMetaInfo> IMarketDataStorage.GetMetaInfoAsync(DateTime date, CancellationToken cancellationToken) => throw new NotSupportedException();
 	

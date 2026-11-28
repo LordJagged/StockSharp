@@ -15,7 +15,13 @@ using StockSharp.Algo.Slippage;
 public partial class Connector : BaseLogReceiver, IConnector
 {
 	private readonly EntityCache _entityCache;
-	private readonly SubscriptionManager _subscriptionManager;
+	private readonly ConnectorSubscriptionManager _subscriptionManager;
+
+	// Orders and positions are answered from the cache where messages are applied to it, in the order they
+	// came. An adapter in the chain reads the cache ahead of the messages still waiting to be applied, so it
+	// is left the market data and the orders an adapter above it asks for by itself.
+	private readonly SnapshotHolderManager _stateSnapshots;
+	private readonly ISnapshotHolder _chainSnapshots;
 
 	// backward compatibility for NewXXX events
 	private readonly CachedSynchronizedSet<Security> _existingSecurities = [];
@@ -45,16 +51,20 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <param name="initChannels">Initialize channels.</param>
 	public Connector(ISecurityStorage securityStorage, IPositionStorage positionStorage,
 		IExchangeInfoProvider exchangeInfoProvider, IStorageRegistry storageRegistry = null,
-		SnapshotRegistry snapshotRegistry = null, StorageBuffer buffer = null, bool initAdapter = true, bool initChannels = true)
+		ISnapshotRegistry snapshotRegistry = null, IStorageBuffer buffer = null, bool initAdapter = true, bool initChannels = true)
 	{
 		Buffer = buffer;
 
 		SecurityStorage = securityStorage ?? throw new ArgumentNullException(nameof(securityStorage));
 		PositionStorage = positionStorage ?? throw new ArgumentNullException(nameof(positionStorage));
 
-		_entityCache = new EntityCache(this, TryGetSecurity, exchangeInfoProvider, PositionStorage);
+		_entityCache = new(this, exchangeInfoProvider, PositionStorage);
+		_stateSnapshots = new(new CacheSnapshots(_entityCache, IsState));
+		_chainSnapshots = new CacheSnapshots(_entityCache, subscription => !IsState(subscription) || !_stateSnapshots.IsPending(subscription.TransactionId));
 
-		_subscriptionManager = new SubscriptionManager(this);
+		var transactionIdGenerator = new MillisecondIncrementalIdGenerator();
+
+		_subscriptionManager = new(this, transactionIdGenerator, UnsubscribeOnDisconnect);
 
 		//SupportLevel1DepthBuilder = true;
 		SupportFilteredMarketDepth = true;
@@ -69,7 +79,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 		if (initAdapter)
 		{
-			Adapter = new BasketMessageAdapter(new MillisecondIncrementalIdGenerator(), new CandleBuilderProvider(ExchangeInfoProvider), new InMemorySecurityMessageAdapterProvider(), new InMemoryPortfolioMessageAdapterProvider(), buffer)
+			Adapter = new BasketMessageAdapter(transactionIdGenerator, new CandleBuilderProvider(ExchangeInfoProvider), new InMemorySecurityMessageAdapterProvider(), new InMemoryPortfolioMessageAdapterProvider(), buffer)
 			{
 				StorageSettings = { StorageRegistry = storageRegistry }
 			};
@@ -107,7 +117,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <summary>
 	/// Snapshot storage registry.
 	/// </summary>
-	public SnapshotRegistry SnapshotRegistry { get; private set; }
+	public ISnapshotRegistry SnapshotRegistry { get; private set; }
 
 	private IBasketSecurityProcessorProvider _basketSecurityProcessorProvider = new BasketSecurityProcessorProvider();
 
@@ -126,13 +136,22 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <remarks>
 	/// Normal case connect/disconnect.
 	/// </remarks>
-	public bool IsRestoreSubscriptionOnNormalReconnect { get; set; } = true;
+	public bool IsRestoreSubscriptionOnNormalReconnect
+	{
+		get => _subscriptionManager.IsRestoreSubscriptionOnNormalReconnect;
+		set => _subscriptionManager.IsRestoreSubscriptionOnNormalReconnect = value;
+	}
 
 	/// <summary>
 	/// Send unsubscribe on disconnect command.
 	/// </summary>
 	/// <remarks>By default is <see langword="true"/>.</remarks>
 	public bool IsAutoUnSubscribeOnDisconnect { get; set; } = true;
+
+	/// <summary>
+	/// Send unsubscribe on disconnect.
+	/// </summary>
+	public virtual bool UnsubscribeOnDisconnect => true;
 
 	/// <summary>
 	/// The number of orders for storage. The default is 1000. If the value is set to <see cref="int.MaxValue"/>, then the orders will not be deleted. If the value is set to 0, then the orders will not be stored.
@@ -147,7 +166,11 @@ public partial class Connector : BaseLogReceiver, IConnector
 	public IdGenerator TransactionIdGenerator
 	{
 		get => Adapter.TransactionIdGenerator;
-		set => Adapter.TransactionIdGenerator = value;
+		set
+		{
+			Adapter.TransactionIdGenerator = value;
+			_subscriptionManager.TransactionIdGenerator = value;
+		}
 	}
 
 	private SecurityIdGenerator _securityIdGenerator = new();
@@ -214,14 +237,14 @@ public partial class Connector : BaseLogReceiver, IConnector
 	public ValueTask<Security> LookupByIdAsync(SecurityId id, CancellationToken cancellationToken)
 		=> SecurityStorage.LookupByIdAsync(id, cancellationToken);
 
-	IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
-		=> SecurityStorage.LookupAsync(criteria, cancellationToken);
+	IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria)
+		=> SecurityStorage.LookupAsync(criteria);
 
 	ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
 		=> SecurityStorage.LookupMessageByIdAsync(id, cancellationToken);
 
-	IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
-		=> SecurityStorage.LookupMessagesAsync(criteria, cancellationToken);
+	IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria)
+		=> SecurityStorage.LookupMessagesAsync(criteria);
 
 	/// <inheritdoc />
 	public virtual IEnumerable<Portfolio> Portfolios => _existingPortfolios.Cache;
@@ -270,28 +293,24 @@ public partial class Connector : BaseLogReceiver, IConnector
 		set => Adapter.SlippageManager = value;
 	}
 
-	private ConnectionStates _connectionState;
-
 	/// <inheritdoc />
 	public ConnectionStates ConnectionState
 	{
-		get => _connectionState;
-		private set
-		{
-			_connectionState = value;
-			_stateChanged?.Invoke();
-		}
+		get => _subscriptionManager.ConnectionState;
+		private set => _subscriptionManager.ConnectionState = value;
 	}
 
 	/// <summary>
 	/// To update <see cref="Security.LastTick"/>, <see cref="Security.BestBid"/>, <see cref="Security.BestAsk"/> at each update of order book and/or trades. By default is enabled.
 	/// </summary>
-	public bool UpdateSecurityLastQuotes { get; set; } = true;
+	[Obsolete("Use Level1ChangeMessage.")]
+	public bool UpdateSecurityLastQuotes { get; set; }
 
 	/// <summary>
 	/// To update <see cref="Security"/> fields when the <see cref="Level1ChangeMessage"/> message appears. By default is enabled.
 	/// </summary>
-	public bool UpdateSecurityByLevel1 { get; set; } = true;
+	[Obsolete("Use Level1ChangeMessage.")]
+	public bool UpdateSecurityByLevel1 { get; set; }
 
 	/// <summary>
 	/// To update <see cref="Security"/> fields when the <see cref="SecurityMessage"/> message appears. By default is enabled.
@@ -326,7 +345,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	}
 
 	/// <summary>
-	/// Increment periodically <see cref="MarketTimeChangedInterval"/> value of <see cref="ILogSource.CurrentTimeUtc"/>.
+	/// Increment periodically <see cref="MarketTimeChangedInterval"/> value of <see cref="ILogSource.CurrentTime"/>.
 	/// </summary>
 	public bool TimeChange { get; set; } = true;
 
@@ -345,12 +364,10 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <inheritdoc />
 	public Subscription OrderLookup { get; } = ToSubscription<OrderStatusMessage>();
 
-	private readonly CachedSynchronizedSet<Subscription> _subscriptionsOnConnect = [];
-
 	/// <summary>
 	/// Send subscriptions on connect.
 	/// </summary>
-	public ISet<Subscription> SubscriptionsOnConnect => _subscriptionsOnConnect;
+	public ISet<Subscription> SubscriptionsOnConnect => _subscriptionManager.SubscriptionsOnConnect;
 
 	private class LookupMessagesOnConnectSet(Connector connector) : SynchronizedSet<MessageTypes>
 	{
@@ -430,7 +447,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 			ConnectionState = ConnectionStates.Connecting;
 
-			OnConnect();
+			AsyncHelper.Run(() => OnConnectAsync(default));
 		}
 		catch (Exception ex)
 		{
@@ -441,7 +458,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <summary>
 	/// Connect to trading system.
 	/// </summary>
-	protected virtual void OnConnect()
+	protected virtual ValueTask OnConnectAsync(CancellationToken cancellationToken)
 	{
 		if (TimeChange)
 			CreateTimer();
@@ -449,7 +466,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 		if (!IsRestoreSubscriptionOnNormalReconnect)
 			_subscriptionManager.ClearCache();
 
-		SendInMessage(new ConnectMessage());
+		return SendInMessageAsync(new ConnectMessage(), cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -467,7 +484,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 		try
 		{
-			OnDisconnect();
+			AsyncHelper.Run(() => OnDisconnectAsync(default));
 		}
 		catch (Exception ex)
 		{
@@ -478,12 +495,12 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <summary>
 	/// Disconnect from trading system.
 	/// </summary>
-	protected virtual void OnDisconnect()
+	protected virtual async ValueTask OnDisconnectAsync(CancellationToken cancellationToken)
 	{
 		if (IsAutoUnSubscribeOnDisconnect)
-			_subscriptionManager.UnSubscribeAll();
+			await ApplySubscriptionManagerActionsAsync(_subscriptionManager.UnSubscribeAll(), cancellationToken);
 
-		SendInMessage(new DisconnectMessage());
+		await SendInMessageAsync(new DisconnectMessage(), cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -528,6 +545,14 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 	/// <inheritdoc />
 	public void RegisterOrder(Order order)
+		=> AsyncHelper.Run(() => RegisterOrderAsync(order));
+
+	/// <summary>
+	/// Register new order asynchronously.
+	/// </summary>
+	/// <param name="order">Registration details.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public async ValueTask RegisterOrderAsync(Order order, CancellationToken cancellationToken = default)
 	{
 		try
 		{
@@ -543,9 +568,8 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 			order.Type ??= order.Price > 0 ? OrderTypes.Limit : OrderTypes.Market;
 
-			InitNewOrder(order);
-
-			OnRegisterOrder(order);
+			await InitNewOrderAsync(order, cancellationToken);
+			await OnRegisterOrderAsync(order, cancellationToken);
 		}
 		catch (Exception ex)
 		{
@@ -554,7 +578,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 			if (transactionId == 0 || order.State != OrderStates.None)
 				transactionId = TransactionIdGenerator.GetNextId();
 
-			SendOrderFailed(order, OrderOperations.Register, ex, transactionId);
+			await SendOrderFailedAsync(order, OrderOperations.Register, ex, transactionId, cancellationToken);
 		}
 	}
 
@@ -568,6 +592,15 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 	/// <inheritdoc />
 	public void EditOrder(Order order, Order changes)
+		=> AsyncHelper.Run(() => EditOrderAsync(order, changes));
+
+	/// <summary>
+	/// Edit the order asynchronously.
+	/// </summary>
+	/// <param name="order">Order to edit.</param>
+	/// <param name="changes">Order to change with new values.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public async ValueTask EditOrderAsync(Order order, Order changes, CancellationToken cancellationToken = default)
 	{
 		if (order is null)
 			throw new ArgumentNullException(nameof(order));
@@ -575,11 +608,12 @@ public partial class Connector : BaseLogReceiver, IConnector
 		if (changes is null)
 			throw new ArgumentNullException(nameof(changes));
 
+		CheckOnOld(order);
+
 		try
 		{
 			this.AddOrderInfoLog(order, nameof(EditOrder));
 
-			CheckOnOld(order);
 			CheckOnNew(changes);
 
 			if (IsOrderEditable(order) != true)
@@ -589,22 +623,33 @@ public partial class Connector : BaseLogReceiver, IConnector
 			_entityCache.AddOrderByEditionId(order, transactionId);
 
 			changes.TransactionId = transactionId;
-			OnEditOrder(order, changes);
+			await OnEditOrderAsync(order, changes, cancellationToken);
 		}
 		catch (Exception ex)
 		{
-			SendOrderFailed(order, OrderOperations.Edit, ex, changes.TransactionId);
+			await SendOrderFailedAsync(order, OrderOperations.Edit, ex, changes.TransactionId, cancellationToken);
 		}
 	}
 
 	/// <inheritdoc />
 	public void ReRegisterOrder(Order oldOrder, Order newOrder)
+		=> AsyncHelper.Run(() => ReRegisterOrderAsync(oldOrder, newOrder));
+
+	/// <summary>
+	/// Reregister the order asynchronously.
+	/// </summary>
+	/// <param name="oldOrder">Cancelling order.</param>
+	/// <param name="newOrder">New order to register.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public async ValueTask ReRegisterOrderAsync(Order oldOrder, Order newOrder, CancellationToken cancellationToken = default)
 	{
 		if (oldOrder is null)
 			throw new ArgumentNullException(nameof(oldOrder));
 
 		if (newOrder is null)
 			throw new ArgumentNullException(nameof(newOrder));
+
+		CheckOnOld(oldOrder);
 
 		try
 		{
@@ -613,16 +658,16 @@ public partial class Connector : BaseLogReceiver, IConnector
 			if (oldOrder.Security != newOrder.Security)
 				throw new ArgumentException(LocalizedStrings.SecuritiesMismatch.Put(newOrder.Security.Id, oldOrder.Security.Id), nameof(newOrder));
 
-			CheckOnOld(oldOrder);
 			CheckOnNew(newOrder);
 
 			if (IsOrderReplaceable(oldOrder) != true)
 				LogWarning("Order {0} is not replaceable.", oldOrder.TransactionId);
 
-			InitNewOrder(newOrder);
+			await InitNewOrderAsync(newOrder, cancellationToken);
+
 			_entityCache.AddOrderByCancelationId(oldOrder, newOrder.TransactionId);
 
-			OnReRegisterOrder(oldOrder, newOrder);
+			await OnReRegisterOrderAsync(oldOrder, newOrder, cancellationToken);
 		}
 		catch (Exception ex)
 		{
@@ -631,49 +676,67 @@ public partial class Connector : BaseLogReceiver, IConnector
 			if (transactionId == 0 || newOrder.State != OrderStates.None)
 				transactionId = TransactionIdGenerator.GetNextId();
 
-			SendOrderFailed(oldOrder, OrderOperations.Cancel, ex, transactionId);
-			SendOrderFailed(newOrder, OrderOperations.Register, ex, transactionId);
+			await SendOrderFailedAsync(oldOrder, OrderOperations.Cancel, ex, transactionId, cancellationToken);
+			await SendOrderFailedAsync(newOrder, OrderOperations.Register, ex, transactionId, cancellationToken);
 		}
 	}
 
 	/// <inheritdoc />
 	public void CancelOrder(Order order)
+		=> AsyncHelper.Run(() => CancelOrderAsync(order));
+
+	/// <summary>
+	/// Cancel the order asynchronously.
+	/// </summary>
+	/// <param name="order">Order to cancel.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public async ValueTask CancelOrderAsync(Order order, CancellationToken cancellationToken = default)
 	{
+		CheckOnOld(order);
+
 		long transactionId = 0;
 
 		try
 		{
 			this.AddOrderInfoLog(order, nameof(CancelOrder));
 
-			CheckOnOld(order);
-
 			transactionId = TransactionIdGenerator.GetNextId();
 			_entityCache.AddOrderByCancelationId(order, transactionId);
 
-			OnCancelOrder(order, transactionId);
+			await OnCancelOrderAsync(order, transactionId, cancellationToken);
 		}
 		catch (Exception ex)
 		{
 			if (transactionId == 0)
 				transactionId = TransactionIdGenerator.GetNextId();
 
-			SendOrderFailed(order, OrderOperations.Cancel, ex, transactionId);
+			await SendOrderFailedAsync(order, OrderOperations.Cancel, ex, transactionId, cancellationToken);
 		}
 	}
 
-	private void SendOrderFailed(Order order, OrderOperations operation, Exception error, long originalTransactionId)
+	private ValueTask SendOrderFailedAsync(Order order, OrderOperations operation, Exception error, long originalTransactionId, CancellationToken cancellationToken)
 	{
 		var fail = new OrderFail
 		{
 			Order = order,
 			Error = error,
-			ServerTime = CurrentTimeUtc,
+			ServerTime = CurrentTime,
 			TransactionId = originalTransactionId,
 		};
 
 		_entityCache.AddOrderFailById(fail, operation, originalTransactionId);
 
-		SendOutMessage(fail.ToMessage(originalTransactionId));
+		var msg = fail.ToMessage(originalTransactionId);
+		TrySetOrderSubscriptionId(msg);
+		return SendOutMessageAsync(msg, cancellationToken);
+	}
+
+	private void TrySetOrderSubscriptionId(ExecutionMessage msg)
+	{
+		var orderSubId = OrderLookup.TransactionId;
+
+		if (orderSubId > 0)
+			msg.SetSubscriptionIds(subscriptionId: orderSubId);
 	}
 
 	private void CheckOnNew(Order order)
@@ -706,12 +769,15 @@ public partial class Connector : BaseLogReceiver, IConnector
 		}
 	}
 
-	private static void CheckOnOld(Order order)
+	private void CheckOnOld(Order order)
 	{
 		CheckOrderState(order);
 
 		if (order.TransactionId == 0)
 			throw new ArgumentException(LocalizedStrings.OrderNoTransId, nameof(order));
+
+		if (!ReferenceEquals(_entityCache.TryGetOrder(order.TransactionId, OrderOperations.Register), order))
+			throw new ArgumentException(LocalizedStrings.OrderNotFound.Put(order.TransactionId), nameof(order));
 	}
 
 	private static void CheckOrderState(Order order)
@@ -739,85 +805,94 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// Initialize registering order (transaction id etc.).
 	/// </summary>
 	/// <param name="order">New order.</param>
-	private void InitNewOrder(Order order)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	private ValueTask InitNewOrderAsync(Order order, CancellationToken cancellationToken)
 	{
 		order.Balance = order.Volume;
 
 		if (order.TransactionId == 0)
 			order.TransactionId = TransactionIdGenerator.GetNextId();
 
-		//order.Connector = this;
-
-		//if (order.Security is ContinuousSecurity)
-		//	order.Security = ((ContinuousSecurity)order.Security).GetSecurity(CurrentTimeUtc);
-
-		order.LocalTime = CurrentTimeUtc;
+		order.LocalTime = CurrentTime;
 		order.ApplyNewState(OrderStates.Pending, this);
 
 		_entityCache.AddOrderByRegistrationId(order);
 
-		SendOutMessage(order.ToMessage());
+		var msg = order.ToMessage();
+		TrySetOrderSubscriptionId(msg);
+		return SendOutMessageAsync(msg, cancellationToken);
 	}
 
 	/// <summary>
 	/// Register new order.
 	/// </summary>
 	/// <param name="order">Registration details.</param>
-	protected void OnRegisterOrder(Order order)
-	{
-		SendInMessage(order.CreateRegisterMessage(GetSecurityId(order.Security)));
-	}
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected ValueTask OnRegisterOrderAsync(Order order, CancellationToken cancellationToken)
+		=> SendInMessageAsync(order.CreateRegisterMessage(GetSecurityId(order.Security)), cancellationToken);
 
 	/// <summary>
 	/// Edit the order.
 	/// </summary>
 	/// <param name="order">Order.</param>
 	/// <param name="changes">Order changes.</param>
-	protected void OnEditOrder(Order order, Order changes)
-	{
-		SendInMessage(order.CreateReplaceMessage(changes, GetSecurityId(order.Security)));
-	}
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected ValueTask OnEditOrderAsync(Order order, Order changes, CancellationToken cancellationToken)
+		=> SendInMessageAsync(order.CreateReplaceMessage(changes, GetSecurityId(order.Security)), cancellationToken);
 
 	/// <summary>
 	/// Reregister the order.
 	/// </summary>
 	/// <param name="oldOrder">Cancelling order.</param>
 	/// <param name="newOrder">New order to register.</param>
-	protected void OnReRegisterOrder(Order oldOrder, Order newOrder)
-	{
-		SendInMessage(oldOrder.CreateReplaceMessage(newOrder, GetSecurityId(newOrder.Security)));
-	}
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected ValueTask OnReRegisterOrderAsync(Order oldOrder, Order newOrder, CancellationToken cancellationToken)
+		=> SendInMessageAsync(oldOrder.CreateReplaceMessage(newOrder, GetSecurityId(newOrder.Security)), cancellationToken);
 
 	/// <summary>
 	/// Cancel the order.
 	/// </summary>
 	/// <param name="order">Order to cancel.</param>
 	/// <param name="transactionId">Order cancellation transaction id.</param>
-	protected void OnCancelOrder(Order order, long transactionId)
-	{
-		SendInMessage(order.CreateCancelMessage(GetSecurityId(order.Security), transactionId));
-	}
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected ValueTask OnCancelOrderAsync(Order order, long transactionId, CancellationToken cancellationToken)
+		=> SendInMessageAsync(order.CreateCancelMessage(GetSecurityId(order.Security), transactionId), cancellationToken);
 
 	/// <inheritdoc />
 	public void CancelOrders(bool? isStopOrder = null, Portfolio portfolio = null, Sides? direction = null, ExchangeBoard board = null, Security security = null, SecurityTypes? securityType = null, long? transactionId = null)
-	{
-		transactionId ??= TransactionIdGenerator.GetNextId();
-
-		_entityCache.TryAddMassCancelationId(transactionId.Value);
-		OnCancelOrders(transactionId.Value, isStopOrder, portfolio, direction, board, security, securityType);
-	}
+		=> AsyncHelper.Run(() => CancelOrdersAsync(isStopOrder, portfolio, direction, board, security, securityType, transactionId));
 
 	/// <summary>
-	/// Cancel orders by filter.
+	/// Cancel orders by filter asynchronously.
 	/// </summary>
-	/// <param name="transactionId">Order cancellation transaction id.</param>
 	/// <param name="isStopOrder"><see langword="true" />, if cancel only a stop orders, <see langword="false" /> - if regular orders, <see langword="null" /> - both.</param>
 	/// <param name="portfolio">Portfolio. If the value is equal to <see langword="null" />, then the portfolio does not match the orders cancel filter.</param>
 	/// <param name="direction">Order side. If the value is <see langword="null" />, the direction does not use.</param>
 	/// <param name="board">Trading board. If the value is equal to <see langword="null" />, then the board does not match the orders cancel filter.</param>
 	/// <param name="security">Instrument. If the value is equal to <see langword="null" />, then the instrument does not match the orders cancel filter.</param>
 	/// <param name="securityType">Security type. If the value is <see langword="null" />, the type does not use.</param>
-	protected void OnCancelOrders(long transactionId, bool? isStopOrder = null, Portfolio portfolio = null, Sides? direction = null, ExchangeBoard board = null, Security security = null, SecurityTypes? securityType = null)
+	/// <param name="transactionId">Order cancellation transaction id.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public ValueTask CancelOrdersAsync(bool? isStopOrder = null, Portfolio portfolio = null, Sides? direction = null, ExchangeBoard board = null, Security security = null, SecurityTypes? securityType = null, long? transactionId = null, CancellationToken cancellationToken = default)
+	{
+		transactionId ??= TransactionIdGenerator.GetNextId();
+
+		_entityCache.TryAddMassCancelationId(transactionId.Value);
+		return OnCancelOrdersAsync(transactionId.Value, cancellationToken, isStopOrder, portfolio, direction, board, security, securityType);
+	}
+
+	/// <summary>
+	/// Cancel orders by filter.
+	/// </summary>
+	/// <param name="transactionId">Order cancellation transaction id.</param>
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <param name="isStopOrder"><see langword="true" />, if cancel only a stop orders, <see langword="false" /> - if regular orders, <see langword="null" /> - both.</param>
+	/// <param name="portfolio">Portfolio. If the value is equal to <see langword="null" />, then the portfolio does not match the orders cancel filter.</param>
+	/// <param name="direction">Order side. If the value is <see langword="null" />, the direction does not use.</param>
+	/// <param name="board">Trading board. If the value is equal to <see langword="null" />, then the board does not match the orders cancel filter.</param>
+	/// <param name="security">Instrument. If the value is equal to <see langword="null" />, then the instrument does not match the orders cancel filter.</param>
+	/// <param name="securityType">Security type. If the value is <see langword="null" />, the type does not use.</param>
+	protected ValueTask OnCancelOrdersAsync(long transactionId, CancellationToken cancellationToken, bool? isStopOrder = null, Portfolio portfolio = null, Sides? direction = null, ExchangeBoard board = null, Security security = null, SecurityTypes? securityType = null)
 	{
 		var cancelMsg = new OrderGroupCancelMessage
 		{
@@ -843,20 +918,18 @@ public partial class Connector : BaseLogReceiver, IConnector
 		if (direction != null)
 			cancelMsg.Side = direction.Value;
 
-		//if (security != null)
-		//	security.ToMessage(securityId).CopyTo(cancelMsg);
-
 		if (securityType != null)
 			cancelMsg.SecurityType = securityType;
 
-		SendInMessage(cancelMsg);
+		return SendInMessageAsync(cancelMsg, cancellationToken);
 	}
 
 	/// <summary>
 	/// Change password.
 	/// </summary>
 	/// <param name="newPassword">New password.</param>
-	public void ChangePassword(SecureString newPassword)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public ValueTask ChangePasswordAsync(SecureString newPassword, CancellationToken cancellationToken)
 	{
 		var msg = new ChangePasswordMessage
 		{
@@ -864,7 +937,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 			TransactionId = TransactionIdGenerator.GetNextId()
 		};
 
-		SendInMessage(msg);
+		return SendInMessageAsync(msg, cancellationToken);
 	}
 
 	private DateTime _prevTime;
@@ -873,7 +946,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	{
 		if (message == _marketTimeMessage)
 		{
-			lock (_marketTimerSync)
+			using (_marketTimerSync.EnterScope())
 				_isMarketTimeHandled = true;
 		}
 
@@ -895,13 +968,12 @@ public partial class Connector : BaseLogReceiver, IConnector
 	}
 
 	/// <inheritdoc />
+	[Obsolete("Use GetSecurityAsync instead.")]
 	public Security GetSecurity(SecurityId securityId)
-		=> GetSecurity(securityId, s => false);
+		// Sync bridge over the async path kept only for the deprecated IConnector contract.
+		=> AsyncHelper.Run(() => GetSecurityAsync(securityId, default));
 
-	private Security TryGetSecurity(SecurityId? securityId)
-		=> securityId == null || securityId.Value == default ? null : GetSecurity(securityId.Value);
-
-	private Security EnsureGetSecurity<TMessage>(TMessage message)
+	private async ValueTask<Security> EnsureGetSecurityAsync<TMessage>(TMessage message, CancellationToken cancellationToken)
 		where TMessage : ISecurityIdMessage, ISubscriptionIdMessage
 	{
 		var secId = message.SecurityId;
@@ -913,7 +985,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 		{
 			var subscrSecId = message
 				.GetSubscriptionIds()
-				.Select(id => _subscriptionManager.TryGetSubscription(id, true, false, null)?.Subscription.SecurityId)
+				.Select(id => _subscriptionManager.TryGetSubscription(id, true, false, null)?.SecurityId)
 				.Where(id => id != null && id.Value != default)
 				.FirstOrDefault();
 
@@ -923,16 +995,21 @@ public partial class Connector : BaseLogReceiver, IConnector
 			secId = subscrSecId.Value;
 		}
 
-		return TryGetSecurity(secId) ?? throw new ArgumentOutOfRangeException(nameof(message), message, LocalizedStrings.SecurityNoFound.Put(secId));
+		return await GetSecurityAsync(secId, cancellationToken) ?? throw new ArgumentOutOfRangeException(nameof(message), message, LocalizedStrings.SecurityNoFound.Put(secId));
 	}
+
+	/// <inheritdoc />
+	public ValueTask<Security> GetSecurityAsync(SecurityId securityId, CancellationToken cancellationToken)
+		=> GetSecurityAsync(securityId, s => false, cancellationToken);
 
 	/// <summary>
 	/// To get the instrument by the code.
 	/// </summary>
 	/// <param name="id">Security ID.</param>
 	/// <param name="changeSecurity">The handler changing the instrument. It returns <see langword="true" /> if the instrument has been changed and the <see cref="SecurityReceived"/> should be called.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Security.</returns>
-	private Security GetSecurity(SecurityId id, Func<Security, bool> changeSecurity)
+	private async ValueTask<Security> GetSecurityAsync(SecurityId id, Func<Security, bool> changeSecurity, CancellationToken cancellationToken)
 	{
 		if (id == default)
 			throw new ArgumentNullException(nameof(id));
@@ -940,7 +1017,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 		if (changeSecurity == null)
 			throw new ArgumentNullException(nameof(changeSecurity));
 
-		var security = SecurityStorage.GetOrCreate(id, key =>
+		var (security, isNew) = await SecurityStorage.GetOrCreateAsync(id, key =>
 		{
 			var idInfo = SecurityIdGenerator.Split(key);
 
@@ -953,7 +1030,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 				Code = code,
 				Board = board,
 			};
-		}, out var isNew);
+		}, cancellationToken);
 
 		if (_existingSecurities.TryAdd(security))
 			_added?.Invoke([security]);
@@ -990,7 +1067,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	/// <summary>
 	/// Clear cache.
 	/// </summary>
-	public virtual void ClearCache()
+	public virtual async ValueTask ClearCacheAsync(CancellationToken cancellationToken)
 	{
 		_entityCache.Clear();
 
@@ -1004,7 +1081,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 
 		_subscriptionManager.ClearCache();
 
-		SendInMessage(new ResetMessage());
+		await SendInMessageAsync(new ResetMessage(), cancellationToken);
 
 		CloseTimer();
 
@@ -1012,17 +1089,23 @@ public partial class Connector : BaseLogReceiver, IConnector
 	}
 
 	/// <summary>
-	/// To release allocated resources. In particular, to disconnect from the trading system via <see cref="Disconnect"/>.
+	/// To release allocated resources. In particular, to disconnect from the trading system.
+	/// It is what both <see cref="IDisposable.Dispose"/> and <see cref="DisposeAsync"/> run.
 	/// </summary>
-	protected override void DisposeManaged()
+	/// <returns><see cref="ValueTask"/></returns>
+	protected virtual async ValueTask DisposeManagedAsync()
 	{
 		_isDisposing = true;
 
 		if (ConnectionState == ConnectionStates.Connected)
 		{
+			LogInfo(nameof(Disconnect));
+
+			ConnectionState = ConnectionStates.Disconnecting;
+
 			try
 			{
-				Disconnect();
+				await OnDisconnectAsync(CancellationToken.None);
 			}
 			catch (Exception ex)
 			{
@@ -1038,20 +1121,50 @@ public partial class Connector : BaseLogReceiver, IConnector
 		//if (ExportState == ConnectionStates.Disconnected || ExportState == ConnectionStates.Failed)
 		//	MarketDataAdapter = null;
 
-		SendInMessage(_disposeMessage);
+		await SendInMessageAsync(_disposeMessage, CancellationToken.None);
 
 		CloseTimer();
 	}
 
+	/// <summary>
+	/// The release as <see cref="IDisposable"/> requires it: the caller is blocked until <see cref="DisposeManagedAsync"/> is over.
+	/// </summary>
+	protected sealed override void DisposeManaged()
+		=> AsyncHelper.Run(DisposeManagedAsync);
+
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public async ValueTask DisposeAsync()
+	{
+		if (!TryBeginDispose())
+			return;
+
+		try
+		{
+			await DisposeManagedAsync();
+			DisposeNative();
+		}
+		finally
+		{
+			EndDispose();
+		}
+	}
+
+	/// <summary>
+	/// Load settings.
+	/// </summary>
+	/// <param name="storage">Settings storage.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		if (storage is null)
 			throw new ArgumentNullException(nameof(storage));
 
 		OrdersKeepCount = storage.GetValue(nameof(OrdersKeepCount), OrdersKeepCount);
+#pragma warning disable CS0618 // Type or member is obsolete
 		UpdateSecurityLastQuotes = storage.GetValue(nameof(UpdateSecurityLastQuotes), UpdateSecurityLastQuotes);
 		UpdateSecurityByLevel1 = storage.GetValue(nameof(UpdateSecurityByLevel1), UpdateSecurityByLevel1);
+#pragma warning restore CS0618 // Type or member is obsolete
 		UpdateSecurityByDefinition = storage.GetValue(nameof(UpdateSecurityByDefinition), UpdateSecurityByDefinition);
 		UpdatePortfolioByChange = storage.GetValue(nameof(UpdatePortfolioByChange), UpdatePortfolioByChange);
 		//ReConnectionSettings.Load(storage.GetValue<SettingsStorage>(nameof(ReConnectionSettings)));
@@ -1059,18 +1172,34 @@ public partial class Connector : BaseLogReceiver, IConnector
 		CheckSteps = storage.GetValue(nameof(CheckSteps), CheckSteps);
 
 		if (storage.ContainsKey(nameof(RiskManager)))
-			RiskManager = storage.GetValue<SettingsStorage>(nameof(RiskManager)).LoadEntire<IRiskManager>();
+			RiskManager = await storage.GetValue<SettingsStorage>(nameof(RiskManager)).LoadEntireAsync<IRiskManager>(cancellationToken);
 
-		Adapter.Load(storage, nameof(Adapter));
+		await Adapter.LoadAsync(storage, nameof(Adapter), cancellationToken);
 
 		MarketTimeChangedInterval = storage.GetValue<TimeSpan>(nameof(MarketTimeChangedInterval));
-		SupportAssociatedSecurity = storage.GetValue(nameof(SupportAssociatedSecurity), SupportAssociatedSecurity);
+		TimeChange = storage.GetValue(nameof(TimeChange), TimeChange);
+
+		var supportBasketSecurities = storage.GetValue(nameof(SupportBasketSecurities), SupportBasketSecurities);
+		var supportSnapshots = storage.GetValue(nameof(SupportSnapshots), SupportSnapshots);
+		var supportAssociatedSecurity = storage.GetValue(nameof(SupportAssociatedSecurity), SupportAssociatedSecurity);
+		var supportFilteredMarketDepth = storage.GetValue(nameof(SupportFilteredMarketDepth), SupportFilteredMarketDepth);
+
+		// Rebuild these wrappers from the inside out so their order is the same as in Adapter's setter.
+		SupportFilteredMarketDepth = false;
+		SupportAssociatedSecurity = false;
+		SupportSnapshots = false;
+		SupportBasketSecurities = false;
+
+		SupportBasketSecurities = supportBasketSecurities;
+		SupportSnapshots = supportSnapshots;
+		SupportAssociatedSecurity = supportAssociatedSecurity;
+		SupportFilteredMarketDepth = supportFilteredMarketDepth;
 
 		var subscriptionsOnConnect = storage.GetValue<object>("LookupMessagesOnConnect") ?? storage.GetValue<object>(nameof(SubscriptionsOnConnect));
 		if (subscriptionsOnConnect is IEnumerable<SettingsStorage> subSettings)
 		{
 			SubscriptionsOnConnect.Clear();
-			SubscriptionsOnConnect.AddRange(subSettings.Select(s => new Subscription(s.Load<DataType>())));
+			SubscriptionsOnConnect.AddRange((await subSettings.LoadAllAsync<DataType>(cancellationToken)).Select(dt => new Subscription(dt)));
 		}
 		else if (subscriptionsOnConnect is string str)
 		{
@@ -1086,20 +1215,27 @@ public partial class Connector : BaseLogReceiver, IConnector
 		IsAutoUnSubscribeOnDisconnect = storage.GetValue(nameof(IsAutoUnSubscribeOnDisconnect), IsAutoUnSubscribeOnDisconnect);
 
 		if (Buffer != null && storage.ContainsKey(nameof(Buffer)))
-			Buffer.Load(storage, nameof(Buffer));
+			await Buffer.LoadAsync(storage, nameof(Buffer), cancellationToken);
 
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 	}
 
-	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	/// <summary>
+	/// Save settings.
+	/// </summary>
+	/// <param name="storage">Settings storage.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="Task"/></returns>
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		if (storage is null)
 			throw new ArgumentNullException(nameof(storage));
 
 		storage.SetValue(nameof(OrdersKeepCount), OrdersKeepCount);
+#pragma warning disable CS0618 // Type or member is obsolete
 		storage.SetValue(nameof(UpdateSecurityLastQuotes), UpdateSecurityLastQuotes);
 		storage.SetValue(nameof(UpdateSecurityByLevel1), UpdateSecurityByLevel1);
+#pragma warning restore CS0618 // Type or member is obsolete
 		storage.SetValue(nameof(UpdateSecurityByDefinition), UpdateSecurityByDefinition);
 		storage.SetValue(nameof(UpdatePortfolioByChange), UpdatePortfolioByChange);
 		//storage.SetValue(nameof(ReConnectionSettings), ReConnectionSettings.Save());
@@ -1107,51 +1243,24 @@ public partial class Connector : BaseLogReceiver, IConnector
 		storage.SetValue(nameof(CheckSteps), CheckSteps);
 
 		if (RiskManager != null)
-			storage.SetValue(nameof(RiskManager), RiskManager.SaveEntire(false));
+			storage.SetValue(nameof(RiskManager), await RiskManager.SaveEntireAsync(false, cancellationToken));
 
-		storage.SetValue(nameof(Adapter), Adapter.Save());
+		storage.SetValue(nameof(Adapter), await Adapter.SaveAsync(cancellationToken));
 
 		storage.SetValue(nameof(MarketTimeChangedInterval), MarketTimeChangedInterval);
+		storage.SetValue(nameof(TimeChange), TimeChange);
+		storage.SetValue(nameof(SupportBasketSecurities), SupportBasketSecurities);
+		storage.SetValue(nameof(SupportFilteredMarketDepth), SupportFilteredMarketDepth);
+		storage.SetValue(nameof(SupportSnapshots), SupportSnapshots);
 		storage.SetValue(nameof(SupportAssociatedSecurity), SupportAssociatedSecurity);
 
-		storage.SetValue(nameof(SubscriptionsOnConnect), _subscriptionsOnConnect.Cache.Select(s => s.DataType.Save()).ToArray());
+		storage.SetValue(nameof(SubscriptionsOnConnect), await _subscriptionManager.SubscriptionsOnConnect.Cache.Select(s => s.DataType).SaveAllAsync(cancellationToken));
 		storage.SetValue(nameof(IsRestoreSubscriptionOnNormalReconnect), IsRestoreSubscriptionOnNormalReconnect);
 		storage.SetValue(nameof(IsAutoUnSubscribeOnDisconnect), IsAutoUnSubscribeOnDisconnect);
 
 		if (Buffer != null)
-			storage.SetValue(nameof(Buffer), Buffer.Save());
+			storage.SetValue(nameof(Buffer), await Buffer.SaveAsync(cancellationToken));
 
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 	}
-
-	#region IMessageChannel implementation
-
-	private Action<Message> _newOutMessage;
-
-	event Action<Message> IMessageChannel.NewOutMessage
-	{
-		add => _newOutMessage += value;
-		remove => _newOutMessage -= value;
-	}
-
-	ChannelStates IMessageChannel.State => ConnectionState == ConnectionStates.Connected ? ChannelStates.Started : ChannelStates.Stopped;
-
-	private Action _stateChanged;
-
-	event Action IMessageChannel.StateChanged
-	{
-		add => _stateChanged += value;
-		remove => _stateChanged -= value;
-	}
-
-	void IMessageChannel.Open() => Connect();
-	void IMessageChannel.Close() => Disconnect();
-	void IMessageChannel.Suspend() { }
-	void IMessageChannel.Resume() { }
-	void IMessageChannel.Clear() { }
-
-	IMessageChannel ICloneable<IMessageChannel>.Clone() => this.Clone();
-	object ICloneable.Clone() => this.Clone();
-
-	#endregion
 }

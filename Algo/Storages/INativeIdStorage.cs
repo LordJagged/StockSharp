@@ -1,130 +1,327 @@
 namespace StockSharp.Algo.Storages;
 
 /// <summary>
-/// Security native identifier storage.
+/// Single storage for security native identifiers.
 /// </summary>
 public interface INativeIdStorage
 {
 	/// <summary>
 	/// The new native security identifier added to storage.
 	/// </summary>
-	event Action<string, SecurityId, object> Added;
+	event Func<SecurityId, object, CancellationToken, ValueTask> Added;
 
 	/// <summary>
-	/// Initialize the storage.
+	/// Get all native security identifiers.
 	/// </summary>
-	/// <returns>Possible errors with storage names. Empty dictionary means initialization without any issues.</returns>
-	IDictionary<string, Exception> Init();
-
-	/// <summary>
-	/// Get native security identifiers for storage.
-	/// </summary>
-	/// <param name="storageName">Storage name.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Security identifiers.</returns>
-	(SecurityId secId, object nativeId)[] Get(string storageName);
+	ValueTask<(SecurityId secId, object nativeId)[]> GetAsync(CancellationToken cancellationToken = default);
 
 	/// <summary>
-	/// Try add native security identifier to storage.
+	/// Try add native security identifier.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
 	/// <param name="securityId">Security identifier.</param>
 	/// <param name="nativeId">Native (internal) trading system security id.</param>
 	/// <param name="isPersistable">Save the identifier as a permanent.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns><see langword="true"/> if native identifier was added. Otherwise, <see langword="false" />.</returns>
-	bool TryAdd(string storageName, SecurityId securityId, object nativeId, bool isPersistable = true);
+	ValueTask<bool> TryAddAsync(SecurityId securityId, object nativeId, bool isPersistable = true, CancellationToken cancellationToken = default);
 
 	/// <summary>
 	/// Try get security identifier by native identifier.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
 	/// <param name="nativeId">Native (internal) trading system security id.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Security identifier.</returns>
-	SecurityId? TryGetByNativeId(string storageName, object nativeId);
+	ValueTask<SecurityId?> TryGetByNativeIdAsync(object nativeId, CancellationToken cancellationToken = default);
 
 	/// <summary>
 	/// Try get native security identifier by identifier.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
 	/// <param name="securityId">Security identifier.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Native (internal) trading system security id.</returns>
-	object TryGetBySecurityId(string storageName, SecurityId securityId);
+	ValueTask<object> TryGetBySecurityIdAsync(SecurityId securityId, CancellationToken cancellationToken = default);
 
 	/// <summary>
 	/// Clear storage.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
-	void Clear(string storageName);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask ClearAsync(CancellationToken cancellationToken = default);
 
 	/// <summary>
-	///Remove by security identifier.
+	/// Remove by security identifier.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
 	/// <param name="securityId">Security identifier.</param>
 	/// <param name="isPersistable">Save the identifier as a permanent.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Operation result.</returns>
-	bool RemoveBySecurityId(string storageName, SecurityId securityId, bool isPersistable = true);
+	ValueTask<bool> RemoveBySecurityIdAsync(SecurityId securityId, bool isPersistable = true, CancellationToken cancellationToken = default);
 
 	/// <summary>
 	/// Remove by native identifier.
 	/// </summary>
-	/// <param name="storageName">Storage name.</param>
 	/// <param name="nativeId">Native (internal) trading system security id.</param>
 	/// <param name="isPersistable">Save the identifier as a permanent.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Operation result.</returns>
-	bool RemoveByNativeId(string storageName, object nativeId, bool isPersistable = true);
+	ValueTask<bool> RemoveByNativeIdAsync(object nativeId, bool isPersistable = true, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
-/// CSV security native identifier storage.
+/// Security native identifier storage provider.
 /// </summary>
-public sealed class CsvNativeIdStorage : INativeIdStorage
+public interface INativeIdStorageProvider : IAsyncDisposable
 {
-	private readonly INativeIdStorage _inMemory = new InMemoryNativeIdStorage();
-	private readonly SynchronizedDictionary<SecurityId, object> _buffer = [];
-
-	private readonly string _path;
+	/// <summary>
+	/// Initialize the storage provider.
+	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Possible errors with storage names. Empty dictionary means initialization without any issues.</returns>
+	ValueTask<Dictionary<string, Exception>> InitAsync(CancellationToken cancellationToken);
 
 	/// <summary>
-	/// Initializes a new instance of the <see cref="CsvNativeIdStorage"/>.
+	/// Get storage for a specific storage name.
+	/// </summary>
+	/// <param name="storageName">Storage name.</param>
+	/// <returns>Storage instance.</returns>
+	INativeIdStorage GetStorage(string storageName);
+}
+
+/// <summary>
+/// CSV security native identifier storage provider.
+/// </summary>
+public class CsvNativeIdStorageProvider : AsyncDisposable, INativeIdStorageProvider
+{
+	private class CsvNativeIdStorage(CsvNativeIdStorageProvider provider, string storageName, InMemoryNativeIdStorage inMemory) : Disposable, INativeIdStorage
+	{
+		private readonly CsvNativeIdStorageProvider _provider = provider ?? throw new ArgumentNullException(nameof(provider));
+		private readonly string _storageName = storageName ?? throw new ArgumentNullException(nameof(storageName));
+		private readonly InMemoryNativeIdStorage _inMemory = inMemory ?? throw new ArgumentNullException(nameof(inMemory));
+
+		private readonly SynchronizedDictionary<SecurityId, object> _buffer = [];
+		private CsvFileWriter _writer;
+		private Func<SecurityId, object, CancellationToken, ValueTask> _added;
+
+		public event Func<SecurityId, object, CancellationToken, ValueTask> Added
+		{
+			add => _added += value;
+			remove => _added -= value;
+		}
+
+		public ValueTask<(SecurityId secId, object nativeId)[]> GetAsync(CancellationToken cancellationToken)
+			=> _inMemory.GetAsync(cancellationToken);
+
+		public async ValueTask<bool> TryAddAsync(SecurityId securityId, object nativeId, bool isPersistable, CancellationToken cancellationToken)
+		{
+			var added = await _inMemory.TryAddAsync(securityId, nativeId, isPersistable, cancellationToken);
+
+			if (!added)
+				return false;
+
+			if (isPersistable)
+				Save(securityId, nativeId);
+
+			var evt = _added;
+			if (evt != null)
+				await evt.InvokeAsync(securityId, nativeId, cancellationToken);
+
+			return true;
+		}
+
+		public async ValueTask ClearAsync(CancellationToken cancellationToken)
+		{
+			await _inMemory.ClearAsync(cancellationToken);
+
+			_buffer.Clear();
+
+			_provider._executor.Add(_ =>
+			{
+				ResetStream();
+				_provider._fileSystem.DeleteFile(GetFileName());
+				return default;
+			});
+		}
+
+		public async ValueTask<bool> RemoveBySecurityIdAsync(SecurityId securityId, bool isPersistable, CancellationToken cancellationToken)
+		{
+			var removed = await _inMemory.RemoveBySecurityIdAsync(securityId, isPersistable, cancellationToken);
+
+			if (!removed)
+				return false;
+
+			if (isPersistable)
+				await SaveAllAsync(cancellationToken);
+
+			return true;
+		}
+
+		public async ValueTask<bool> RemoveByNativeIdAsync(object nativeId, bool isPersistable, CancellationToken cancellationToken)
+		{
+			var removed = await _inMemory.RemoveByNativeIdAsync(nativeId, isPersistable, cancellationToken);
+
+			if (!removed)
+				return false;
+
+			if (isPersistable)
+				await SaveAllAsync(cancellationToken);
+
+			return true;
+		}
+
+		public ValueTask<SecurityId?> TryGetByNativeIdAsync(object nativeId, CancellationToken cancellationToken)
+			=> _inMemory.TryGetByNativeIdAsync(nativeId, cancellationToken);
+
+		public ValueTask<object> TryGetBySecurityIdAsync(SecurityId securityId, CancellationToken cancellationToken)
+			=> _inMemory.TryGetBySecurityIdAsync(securityId, cancellationToken);
+
+		private void Save(SecurityId securityId, object nativeId)
+		{
+			_buffer[securityId] = nativeId;
+
+			_provider._executor.Add(t =>
+			{
+				var items = _buffer.SyncGet(c => c.CopyAndClear()).Select(t => (t.Key, t.Value)).ToArray();
+				return WriteItemsToFile(items, rewriteAll: false, t);
+			});
+		}
+
+		private async ValueTask SaveAllAsync(CancellationToken cancellationToken)
+		{
+			_buffer.Clear();
+
+			var items = await _inMemory.GetAsync(cancellationToken);
+
+			_provider._executor.Add(t => WriteItemsToFile(items, rewriteAll: true, cancellationToken));
+		}
+
+		private async ValueTask WriteItemsToFile((SecurityId secId, object nativeId)[] items, bool rewriteAll, CancellationToken cancellationToken)
+		{
+			var fileName = GetFileName();
+			var fs = _provider._fileSystem;
+
+			if (rewriteAll)
+			{
+				ResetStream();
+
+				if (fs.FileExists(fileName))
+					fs.DeleteFile(fileName);
+
+				if (items.Length == 0)
+					return;
+			}
+			else if (items.Length == 0)
+			{
+				return;
+			}
+
+			var appendHeader = !fs.FileExists(fileName) || fs.GetFileLength(fileName) == 0;
+
+			if (_writer == null)
+			{
+				var stream = new TransactionFileStream(_provider._fileSystem, fileName, FileMode.Append);
+				_writer = stream.CreateCsvWriter(leaveOpen: false);
+			}
+
+			if (appendHeader)
+				await WriteHeaderAsync(_writer, items[0].nativeId, cancellationToken);
+
+			foreach (var (secId, nativeId) in items)
+				await WriteItemAsync(_writer, secId, nativeId, cancellationToken);
+
+			await _writer.CommitAsync(cancellationToken);
+		}
+
+		private void ResetStream()
+		{
+			_writer?.Dispose();
+			_writer = null;
+		}
+
+		private string GetFileName() => Path.Combine(_provider._path, _storageName + ".csv");
+
+		protected override void DisposeManaged()
+		{
+			ResetStream();
+			base.DisposeManaged();
+		}
+	}
+
+	private readonly SynchronizedDictionary<string, CsvNativeIdStorage> _storages = new(StringComparer.InvariantCultureIgnoreCase);
+	private readonly InMemoryNativeIdStorageProvider _inMemoryProvider = new();
+
+	private readonly string _path;
+	private readonly ChannelExecutor _executor;
+	private readonly IFileSystem _fileSystem;
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="CsvNativeIdStorageProvider"/>.
 	/// </summary>
 	/// <param name="path">Path to storage.</param>
-	public CsvNativeIdStorage(string path)
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	[Obsolete("Use IFileSystem overload.")]
+	public CsvNativeIdStorageProvider(string path, ChannelExecutor executor)
+		: this(Paths.FileSystem, path, executor)
 	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="CsvNativeIdStorageProvider"/>.
+	/// </summary>
+	/// <param name="fileSystem"><see cref="IFileSystem"/></param>
+	/// <param name="path">Path to storage.</param>
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	public CsvNativeIdStorageProvider(IFileSystem fileSystem, string path, ChannelExecutor executor)
+	{
+		_fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+
 		if (path == null)
 			throw new ArgumentNullException(nameof(path));
 
 		_path = path.ToFullPath();
-		_delayAction = new DelayAction(ex => ex.LogError());
-	}
-
-	private DelayAction _delayAction;
-
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	public DelayAction DelayAction
-	{
-		get => _delayAction;
-		set => _delayAction = value ?? throw new ArgumentNullException(nameof(value));
+		_executor = executor ?? throw new ArgumentNullException(nameof(executor));
 	}
 
 	/// <inheritdoc />
-	public event Action<string, SecurityId, object> Added;
+	protected override ValueTask DisposeManaged()
+	{
+		return _executor.AddAndWaitAsync(_ =>
+		{
+			foreach (var storage in _storages.Values)
+				storage.Dispose();
+
+			_storages.Clear();
+			return default;
+		}).AsValueTask();
+	}
 
 	/// <inheritdoc />
-	public IDictionary<string, Exception> Init()
+	public INativeIdStorage GetStorage(string storageName)
 	{
-		Directory.CreateDirectory(_path);
+		if (storageName.IsEmpty())
+			throw new ArgumentNullException(nameof(storageName));
 
-		var errors = _inMemory.Init();
+		return _storages.SafeAdd(storageName, key =>
+		{
+			var inMemory = (InMemoryNativeIdStorage)_inMemoryProvider.GetStorage(key);
+			return new CsvNativeIdStorage(this, key, inMemory);
+		});
+	}
 
-		var files = Directory.GetFiles(_path, "*.csv");
+	/// <inheritdoc />
+	public async ValueTask<Dictionary<string, Exception>> InitAsync(CancellationToken cancellationToken)
+	{
+		_fileSystem.CreateDirectory(_path);
+
+		var errors = await _inMemoryProvider.InitAsync(cancellationToken);
+
+		var files = _fileSystem.EnumerateFiles(_path, "*.csv");
 
 		foreach (var fileName in files)
 		{
 			try
 			{
-				LoadFile(fileName);
+				await LoadFileAsync(fileName, cancellationToken);
 			}
 			catch (Exception ex)
 			{
@@ -135,203 +332,20 @@ public sealed class CsvNativeIdStorage : INativeIdStorage
 		return errors;
 	}
 
-	/// <inheritdoc />
-	public (SecurityId, object)[] Get(string storageName) => _inMemory.Get(storageName);
-
-	/// <inheritdoc />
-	public bool TryAdd(string storageName, SecurityId securityId, object nativeId, bool isPersistable)
+	private async ValueTask LoadFileAsync(string fileName, CancellationToken cancellationToken)
 	{
-		var added = _inMemory.TryAdd(storageName, securityId, nativeId, isPersistable);
-
-		if (!added)
-			return false;
-
-		if (isPersistable)
-			Save(storageName, securityId, nativeId);
-
-		Added?.Invoke(storageName, securityId, nativeId);
-
-		return true;
-	}
-
-	/// <inheritdoc />
-	public void Clear(string storageName)
-	{
-		_inMemory.Clear(storageName);
-		_buffer.Clear();
-		DelayAction.DefaultGroup.Add(() => File.Delete(GetFileName(storageName)));
-	}
-
-	/// <inheritdoc />
-	public bool RemoveBySecurityId(string storageName, SecurityId securityId, bool isPersistable)
-	{
-		var added = _inMemory.RemoveBySecurityId(storageName, securityId, isPersistable);
-
-		if (!added)
-			return false;
-
-		if (isPersistable)
-			SaveAll(storageName);
-
-		return true;
-	}
-
-	/// <inheritdoc />
-	public bool RemoveByNativeId(string storageName, object nativeId, bool isPersistable)
-	{
-		var added = _inMemory.RemoveByNativeId(storageName, nativeId, isPersistable);
-
-		if (!added)
-			return false;
-
-		if (isPersistable)
-			SaveAll(storageName);
-
-		return true;
-	}
-
-	private void SaveAll(string storageName)
-	{
-		_buffer.Clear();
-
-		DelayAction.DefaultGroup.Add(() =>
+		await Do.InvariantAsync(async () =>
 		{
-			var fileName = GetFileName(storageName);
-
-			File.Delete(fileName);
-
-			var items = _inMemory.Get(storageName);
-
-			if (items.Length == 0)
-				return;
-
-			using var writer = new TransactionFileStream(fileName, FileMode.Append).CreateCsvWriter();
-
-			WriteHeader(writer, items.FirstOrDefault().nativeId);
-
-			foreach (var (secId, nativeId) in items)
-				WriteItem(writer, secId, nativeId);
-		});
-	}
-
-	/// <inheritdoc />
-	public SecurityId? TryGetByNativeId(string storageName, object nativeId)
-		=> _inMemory.TryGetByNativeId(storageName, nativeId);
-
-	/// <inheritdoc />
-	public object TryGetBySecurityId(string storageName, SecurityId securityId)
-		=> _inMemory.TryGetBySecurityId(storageName, securityId);
-
-	private static object[] TryTupleToValues(object nativeId)
-	{
-		if (nativeId is null)
-			throw new ArgumentNullException(nameof(nativeId));
-
-		if (!nativeId.GetType().IsTuple())
-			return null;
-
-		var tupleValues = nativeId.ToValues().ToArray();
-
-		if (tupleValues.Length == 0)
-			throw new ArgumentOutOfRangeException(nameof(nativeId), nativeId, LocalizedStrings.InvalidValue);
-
-		return tupleValues;
-	}
-
-	private static void WriteHeader(CsvFileWriter writer, object nativeId)
-	{
-		var tupleValues = TryTupleToValues(nativeId);
-
-		const string symbol = "Symbol";
-		const string board = "Board";
-
-		if (tupleValues is not null)
-		{
-			writer.WriteRow(new[]
-			{
-				symbol,
-				board,
-			}.Concat(tupleValues.Select(v => GetTypeName(v.GetType()))));
-		}
-		else
-		{
-			writer.WriteRow(
-			[
-				symbol,
-				board,
-				GetTypeName(nativeId.GetType()),
-			]);
-		}
-	}
-
-	private static void WriteItem(CsvFileWriter writer, SecurityId securityId, object nativeId)
-	{
-		var tupleValues = TryTupleToValues(nativeId);
-
-		if (tupleValues is not null)
-		{
-			writer.WriteRow(new[]
-			{
-				securityId.SecurityCode,
-				securityId.BoardCode
-			}.Concat(tupleValues.Select(v => v.To<string>())));
-		}
-		else
-		{
-			writer.WriteRow(
-			[
-				securityId.SecurityCode,
-				securityId.BoardCode,
-				nativeId.ToString()
-			]);
-		}
-	}
-
-	private void Save(string storageName, SecurityId securityId, object nativeId)
-	{
-		_buffer[securityId] = nativeId;
-
-		DelayAction.DefaultGroup.Add(() =>
-		{
-			var items = _buffer.SyncGet(c => c.CopyAndClear());
-
-			if (items.Length == 0)
-				return;
-
-			var fileName = GetFileName(storageName);
-
-			var appendHeader = !File.Exists(fileName) || new FileInfo(fileName).Length == 0;
-
-			using var writer = new TransactionFileStream(fileName, FileMode.Append).CreateCsvWriter();
-
-			if (appendHeader)
-				WriteHeader(writer, nativeId);
-
-			foreach (var item in items)
-				WriteItem(writer, item.Key, item.Value);
-		});
-	}
-
-	private string GetFileName(string storageName) => Path.Combine(_path, storageName + ".csv");
-
-	private static string GetTypeName(Type nativeIdType) => nativeIdType.TryGetCSharpAlias() ?? nativeIdType.GetTypeName(false);
-
-	private void LoadFile(string fileName)
-	{
-		Do.Invariant(() =>
-		{
-			if (!File.Exists(fileName))
+			if (!_fileSystem.FileExists(fileName))
 				return;
 
 			var name = Path.GetFileNameWithoutExtension(fileName);
 
 			var pairs = new List<(SecurityId, object)>();
 
-			using (var stream = new FileStream(fileName, FileMode.Open, FileAccess.Read))
+			using (var reader = _fileSystem.OpenRead(fileName).CreateCsvReader(Encoding.UTF8, false))
 			{
-				var reader = stream.CreateCsvReader(Encoding.UTF8);
-
-				reader.NextLine();
+				await reader.NextLineAsync(cancellationToken);
 				reader.Skip(2);
 
 				var types = new List<Type>();
@@ -341,7 +355,7 @@ public sealed class CsvNativeIdStorage : INativeIdStorage
 
 				var isTuple = types.Count > 1;
 
-				while (reader.NextLine())
+				while (await reader.NextLineAsync(cancellationToken))
 				{
 					var securityId = new SecurityId
 					{
@@ -367,9 +381,78 @@ public sealed class CsvNativeIdStorage : INativeIdStorage
 				}
 			}
 
-			((InMemoryNativeIdStorage)_inMemory).Add(name, pairs);
+			var inMemory = (InMemoryNativeIdStorage)_inMemoryProvider.GetStorage(name);
+			inMemory.Add(pairs);
 		});
-        }
+	}
+
+	private static object[] TryTupleToValues(object nativeId)
+	{
+		if (nativeId is null)
+			throw new ArgumentNullException(nameof(nativeId));
+
+		if (!nativeId.GetType().IsTuple())
+			return null;
+
+		var tupleValues = nativeId.ToValues().ToArray();
+
+		if (tupleValues.Length == 0)
+			throw new ArgumentOutOfRangeException(nameof(nativeId), nativeId, LocalizedStrings.InvalidValue);
+
+		return tupleValues;
+	}
+
+	private static ValueTask WriteHeaderAsync(CsvFileWriter writer, object nativeId, CancellationToken cancellationToken)
+	{
+		var tupleValues = TryTupleToValues(nativeId);
+
+		const string symbol = "Symbol";
+		const string board = "Board";
+
+		if (tupleValues is not null)
+		{
+			return writer.WriteRowAsync(new[]
+			{
+				symbol,
+				board,
+			}.Concat(tupleValues.Select(v => GetTypeName(v.GetType()))),
+			cancellationToken);
+		}
+		else
+		{
+			return writer.WriteRowAsync(
+			[
+				symbol,
+				board,
+				GetTypeName(nativeId.GetType()),
+			], cancellationToken);
+		}
+	}
+
+	private static ValueTask WriteItemAsync(CsvFileWriter writer, SecurityId securityId, object nativeId, CancellationToken cancellationToken)
+	{
+		var tupleValues = TryTupleToValues(nativeId);
+
+		if (tupleValues is not null)
+		{
+			return writer.WriteRowAsync(new[]
+			{
+				securityId.SecurityCode,
+				securityId.BoardCode
+			}.Concat(tupleValues.Select(v => v.To<string>())), cancellationToken);
+		}
+		else
+		{
+			return writer.WriteRowAsync(
+			[
+				securityId.SecurityCode,
+				securityId.BoardCode,
+				nativeId.ToString()
+			], cancellationToken);
+		}
+	}
+
+	private static string GetTypeName(Type nativeIdType) => nativeIdType.TryGetCSharpAlias() ?? nativeIdType.GetTypeName(false);
 }
 
 /// <summary>
@@ -377,138 +460,133 @@ public sealed class CsvNativeIdStorage : INativeIdStorage
 /// </summary>
 public class InMemoryNativeIdStorage : INativeIdStorage
 {
-	private readonly Dictionary<string, PairSet<SecurityId, object>> _nativeIds = new(StringComparer.InvariantCultureIgnoreCase);
-	private readonly SyncObject _syncRoot = new();
+	private readonly PairSet<SecurityId, object> _nativeIds = [];
+	private readonly Lock _syncRoot = new();
 
-	private Action<string, SecurityId, object> _added;
+	private Func<SecurityId, object, CancellationToken, ValueTask> _added;
 
-	event Action<string, SecurityId, object> INativeIdStorage.Added
+	/// <inheritdoc />
+	public event Func<SecurityId, object, CancellationToken, ValueTask> Added
 	{
 		add => _added += value;
 		remove => _added -= value;
 	}
 
-	IDictionary<string, Exception> INativeIdStorage.Init()
+	internal void Add(IEnumerable<(SecurityId secId, object nativeId)> ids)
 	{
-		return new Dictionary<string, Exception>();
-	}
-
-	internal void Add(string storageName, IEnumerable<(SecurityId secId, object nativeId)> ids)
-	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
 		if (ids == null)
 			throw new ArgumentNullException(nameof(ids));
 
-		lock (_syncRoot)
+		using (_syncRoot.EnterScope())
 		{
-			var dict = _nativeIds.SafeAdd(storageName);
-
 			foreach (var (secId, nativeId) in ids)
 			{
 				// skip duplicates
-				if (dict.ContainsKey(secId) || dict.ContainsValue(nativeId))
+				if (_nativeIds.ContainsKey(secId) || _nativeIds.ContainsValue(nativeId))
 					continue;
 
-				dict.Add(secId, nativeId);
+				_nativeIds.Add(secId, nativeId);
 			}
 		}
 	}
 
-	bool INativeIdStorage.TryAdd(string storageName, SecurityId securityId, object nativeId, bool isPersistable)
+	/// <inheritdoc />
+	public async ValueTask<bool> TryAddAsync(SecurityId securityId, object nativeId, bool isPersistable, CancellationToken cancellationToken)
 	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
 		if (nativeId == null)
 			throw new ArgumentNullException(nameof(nativeId));
 
-		lock (_syncRoot)
+		using (_syncRoot.EnterScope())
 		{
-			var added = _nativeIds.SafeAdd(storageName).TryAdd(securityId, nativeId);
+			var added = _nativeIds.TryAdd(securityId, nativeId);
 
 			if (!added)
 				return false;
 		}
 
-		_added?.Invoke(storageName, securityId, nativeId);
+		var evt = _added;
+		if (evt != null)
+			await evt.InvokeAsync(securityId, nativeId, cancellationToken);
 
 		return true;
 	}
 
-	object INativeIdStorage.TryGetBySecurityId(string storageName, SecurityId securityId)
+	/// <inheritdoc />
+	public ValueTask<object> TryGetBySecurityIdAsync(SecurityId securityId, CancellationToken cancellationToken)
 	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
-		lock (_syncRoot)
-			return _nativeIds.TryGetValue(storageName)?.TryGetValue(securityId);
+		using (_syncRoot.EnterScope())
+			return new(_nativeIds.TryGetValue(securityId));
 	}
 
-	void INativeIdStorage.Clear(string storageName)
+	/// <inheritdoc />
+	public ValueTask ClearAsync(CancellationToken cancellationToken)
 	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
+		using (_syncRoot.EnterScope())
+			_nativeIds.Clear();
 
-		lock (_syncRoot)
-			_nativeIds.Remove(storageName);
+		return default;
 	}
 
-	SecurityId? INativeIdStorage.TryGetByNativeId(string storageName, object nativeId)
+	/// <inheritdoc />
+	public ValueTask<SecurityId?> TryGetByNativeIdAsync(object nativeId, CancellationToken cancellationToken)
 	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
 		var securityId = default(SecurityId);
 
-		lock (_syncRoot)
+		using (_syncRoot.EnterScope())
 		{
-			if (_nativeIds.TryGetValue(storageName)?.TryGetKey(nativeId, out securityId) != true)
-				return null;
+			if (!_nativeIds.TryGetKey(nativeId, out securityId))
+				return new((SecurityId?)null);
 		}
 
-		return securityId;
+		return new(securityId);
 	}
 
-	(SecurityId, object)[] INativeIdStorage.Get(string storageName)
+	/// <inheritdoc />
+	public ValueTask<(SecurityId secId, object nativeId)[]> GetAsync(CancellationToken cancellationToken)
+	{
+		using (_syncRoot.EnterScope())
+			return new([.. _nativeIds.Select(p => (p.Key, p.Value))]);
+	}
+
+	/// <inheritdoc />
+	public ValueTask<bool> RemoveBySecurityIdAsync(SecurityId securityId, bool isPersistable, CancellationToken cancellationToken)
+	{
+		using (_syncRoot.EnterScope())
+			return new(_nativeIds.Remove(securityId));
+	}
+
+	/// <inheritdoc />
+	public ValueTask<bool> RemoveByNativeIdAsync(object nativeId, bool isPersistable, CancellationToken cancellationToken)
+	{
+		using (_syncRoot.EnterScope())
+			return new(_nativeIds.RemoveByValue(nativeId));
+	}
+}
+
+/// <summary>
+/// In memory security native identifier storage provider.
+/// </summary>
+public class InMemoryNativeIdStorageProvider : AsyncDisposable, INativeIdStorageProvider
+{
+	private readonly SynchronizedDictionary<string, InMemoryNativeIdStorage> _storages = new(StringComparer.InvariantCultureIgnoreCase);
+
+	/// <inheritdoc />
+	public ValueTask<Dictionary<string, Exception>> InitAsync(CancellationToken cancellationToken)
+		=> new([]);
+
+	/// <inheritdoc />
+	public INativeIdStorage GetStorage(string storageName)
 	{
 		if (storageName.IsEmpty())
 			throw new ArgumentNullException(nameof(storageName));
 
-		lock (_syncRoot)
-			return _nativeIds.TryGetValue(storageName)?.Select(p => (p.Key, p.Value)).ToArray() ?? [];
+		return _storages.SafeAdd(storageName, _ => new InMemoryNativeIdStorage());
 	}
 
-	bool INativeIdStorage.RemoveBySecurityId(string storageName, SecurityId securityId, bool isPersistable)
+	/// <inheritdoc />
+	protected override ValueTask DisposeManaged()
 	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
-		lock (_syncRoot)
-		{
-			var set = _nativeIds.TryGetValue(storageName);
-
-			if (set == null)
-				return false;
-
-			return set.Remove(securityId);
-		}
-	}
-
-	bool INativeIdStorage.RemoveByNativeId(string storageName, object nativeId, bool isPersistable)
-	{
-		if (storageName.IsEmpty())
-			throw new ArgumentNullException(nameof(storageName));
-
-		lock (_syncRoot)
-		{
-			var set = _nativeIds.TryGetValue(storageName);
-
-			if (set == null)
-				return false;
-
-			return set.RemoveByValue(nativeId);
-		}
+		_storages.Clear();
+		return default;
 	}
 }

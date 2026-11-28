@@ -23,23 +23,24 @@ public class SharpeRatioParameter : RiskAdjustedRatioParameter
 	}
 
 	/// <inheritdoc />
-	protected override void AddRiskSample(decimal ret)
+	protected override void AddRiskSample(decimal ret, long count)
 	{
-		_sumSq += ret * ret;
+		_sumSq += ret * ret * count;
 	}
 
 	/// <inheritdoc />
-	protected override decimal GetRisk(int count, decimal sumReturn)
+	protected override decimal GetRisk(long count, decimal sumReturn)
 	{
 		if (count < 2)
 			return 0;
 
 		var avg = sumReturn / count;
-		return (decimal)Math.Sqrt((double)((_sumSq - avg * avg * count) / (count - 1)));
+		var variance = (_sumSq - avg * avg * count) / (count - 1);
+		return variance > 0 ? (decimal)Math.Sqrt((double)variance) : 0;
 	}
 
 	/// <inheritdoc />
-	protected override bool HasEnoughRiskSamples(int count)
+	protected override bool HasEnoughRiskSamples(long count)
 		=> count >= 2;
 
 	/// <inheritdoc />
@@ -50,17 +51,17 @@ public class SharpeRatioParameter : RiskAdjustedRatioParameter
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue("SumSq", _sumSq);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		_sumSq = storage.GetValue<decimal>("SumSq");
 	}

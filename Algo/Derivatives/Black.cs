@@ -11,23 +11,11 @@ public class Black : BlackScholes
 	/// Initializes a new instance of the <see cref="Black"/>.
 	/// </summary>
 	/// <param name="option">Options contract.</param>
-	/// <param name="securityProvider">The provider of information about instruments.</param>
-	/// <param name="dataProvider">The market data provider.</param>
-	/// <param name="exchangeInfoProvider">Exchanges and trading boards provider.</param>
-	public Black(Security option, ISecurityProvider securityProvider, IMarketDataProvider dataProvider, IExchangeInfoProvider exchangeInfoProvider)
-		: base(option, securityProvider, dataProvider, exchangeInfoProvider)
-	{
-	}
-
-	/// <summary>
-	/// Initializes a new instance of the <see cref="Black"/>.
-	/// </summary>
-	/// <param name="option">Options contract.</param>
 	/// <param name="underlyingAsset">Underlying asset.</param>
 	/// <param name="dataProvider">The market data provider.</param>
-	/// <param name="exchangeInfoProvider">Exchanges and trading boards provider.</param>
-	public Black(Security option, Security underlyingAsset, IMarketDataProvider dataProvider, IExchangeInfoProvider exchangeInfoProvider)
-		: base(option, underlyingAsset, dataProvider, exchangeInfoProvider)
+	/// <param name="expirationTime">Explicit option expiration moment. If <c>null</c>, <see cref="Security.ExpiryDate"/> is used when available: with its time of day, or at the board's expiry time for a date alone.</param>
+	public Black(Security option, Security underlyingAsset, IMarketDataProvider dataProvider, DateTime? expirationTime = null)
+		: base(option, underlyingAsset, dataProvider, expirationTime)
 	{
 	}
 
@@ -43,51 +31,42 @@ public class Black : BlackScholes
 		}
 	}
 
-	private decimal? GetExpRate(DateTime currentTime)
+	/// <inheritdoc />
+	protected override decimal CalcPremium(decimal deviation, decimal assetPrice, double timeToExp)
 	{
-		var timeLine = GetExpirationTimeLine(currentTime);
+		// The option is written on a forward, so both legs of the payoff are discounted once and by the
+		// same rate: C = e^(-rT) * (F * N(d1) - K * N(d2)). Pricing the legs at a zero rate and applying
+		// e^(-rT) to their difference is that formula, and it leaves the strike discounted exactly once.
+		var premium = DerivativesHelper.Premium(OptionType, GetStrike(), assetPrice, 0, 0, deviation, timeToExp, D1(deviation, assetPrice, timeToExp));
 
-		if (timeLine == null)
-			return null;
-
-		return (decimal)DerivativesHelper.ExpRate(RiskFree, timeLine.Value);
+		return (decimal)DerivativesHelper.ExpRate(RiskFree, timeToExp) * premium;
 	}
 
 	/// <inheritdoc />
-	public override decimal? Premium(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
+	protected override decimal CalcDelta(decimal deviation, decimal assetPrice, double timeToExp)
+		=> (decimal)DerivativesHelper.ExpRate(RiskFree, timeToExp) * base.CalcDelta(deviation, assetPrice, timeToExp);
+
+	/// <inheritdoc />
+	protected override decimal CalcGamma(decimal deviation, decimal assetPrice, double timeToExp)
+		=> (decimal)DerivativesHelper.ExpRate(RiskFree, timeToExp) * base.CalcGamma(deviation, assetPrice, timeToExp);
+
+	/// <inheritdoc />
+	protected override decimal CalcVega(decimal deviation, decimal assetPrice, double timeToExp)
+		=> (decimal)DerivativesHelper.ExpRate(RiskFree, timeToExp) * base.CalcVega(deviation, assetPrice, timeToExp);
+
+	/// <inheritdoc />
+	protected override decimal CalcTheta(decimal deviation, decimal assetPrice, double timeToExp)
 	{
-		return GetExpRate(currentTime) * base.Premium(currentTime, deviation, assetPrice);
+		var expRate = (decimal)DerivativesHelper.ExpRate(RiskFree, timeToExp);
+		var diffusion = expRate * DerivativesHelper.Theta(OptionType, GetStrike(), assetPrice, 0, deviation, timeToExp, D1(deviation, assetPrice, timeToExp));
+		var carry = RiskFree * CalcPremium(deviation, assetPrice, timeToExp) / 365m;
+
+		return diffusion + carry;
 	}
 
 	/// <inheritdoc />
-	public override decimal? Delta(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
-	{
-		return GetExpRate(currentTime) * base.Delta(currentTime, deviation, assetPrice);
-	}
-
-	/// <inheritdoc />
-	public override decimal? Gamma(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
-	{
-		return GetExpRate(currentTime) * base.Gamma(currentTime, deviation, assetPrice);
-	}
-
-	/// <inheritdoc />
-	public override decimal? Vega(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
-	{
-		return GetExpRate(currentTime) * base.Vega(currentTime, deviation, assetPrice);
-	}
-
-	/// <inheritdoc />
-	public override decimal? Theta(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
-	{
-		return GetExpRate(currentTime) * base.Theta(currentTime, deviation, assetPrice);
-	}
-
-	/// <inheritdoc />
-	public override decimal? Rho(DateTime currentTime, decimal? deviation = null, decimal? assetPrice = null)
-	{
-		return GetExpRate(currentTime) * base.Rho(currentTime, deviation, assetPrice);
-	}
+	protected override decimal CalcRho(decimal deviation, decimal assetPrice, double timeToExp)
+		=> -0.01m * (decimal)timeToExp * CalcPremium(deviation, assetPrice, timeToExp);
 
 	/// <inheritdoc />
 	protected override double D1(decimal deviation, decimal assetPrice, double timeToExp)

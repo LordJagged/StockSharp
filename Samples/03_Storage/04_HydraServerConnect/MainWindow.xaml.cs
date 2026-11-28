@@ -4,7 +4,7 @@ using System;
 using System.IO;
 using System.Windows;
 
-using Ecng.Common;
+using Ecng.IO;
 using Ecng.Serialization;
 using Ecng.Configuration;
 using Ecng.Xaml;
@@ -26,6 +26,7 @@ public partial class MainWindow
 	private ChartCandleElement _candleElement;
 
 	private const string _connectorFile = "ConnectorFile.json";
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	public MainWindow()
 	{
@@ -34,11 +35,7 @@ public partial class MainWindow
 		// registering all connectors
 		ConfigManager.RegisterService<IMessageAdapterProvider>(new InMemoryMessageAdapterProvider(_connector.Adapter.InnerAdapters));
 
-		if (File.Exists(_connectorFile))
-		{
-			_connector.Load(_connectorFile.Deserialize<SettingsStorage>());
-		}
-		else
+		if (!_fileSystem.FileExists(_connectorFile))
 		{
 			var adapter = new Fix.FixMessageAdapter(_connector.TransactionIdGenerator)
 			{
@@ -51,19 +48,12 @@ public partial class MainWindow
 				// required for non anonymous access
 				//
 				//Password = "hydra_user".To<SecureString>()
-
-				//
-				// uncomment to enable binary mode
-				//
-				//IsBinaryEnabled = true,
 			};
 
 			// turning off the support of the transactional messages
 			adapter.ChangeSupported(false, false);
 
 			_connector.Adapter.InnerAdapters.Add(adapter);
-
-			_connector.Save().Serialize(_connectorFile);
 		}
 
 		CandleDataTypeEdit.DataType = TimeSpan.FromMinutes(5).TimeFrame();
@@ -78,6 +68,16 @@ public partial class MainWindow
 		_connector.CandleReceived += Connector_CandleReceived;
 	}
 
+	private async void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+
+		if (_fileSystem.FileExists(_connectorFile))
+			await _connector.LoadAsync(await _connectorFile.DeserializeAsync<SettingsStorage>(_fileSystem, default), default);
+		else
+			await (await _connector.SaveAsync(default)).SerializeAsync(_fileSystem, _connectorFile, true, default);
+	}
+
 	private void Connector_ConnectionError(Exception error)
 	{
 		this.GuiAsync(() =>
@@ -86,11 +86,11 @@ public partial class MainWindow
 		});
 	}
 
-	private void Setting_Click(object sender, RoutedEventArgs e)
+	private async void Setting_Click(object sender, RoutedEventArgs e)
 	{
-		if (_connector.Configure(this))
+		if (await _connector.ConfigureAsync(this, default))
 		{
-			_connector.Save().Serialize(_connectorFile);
+			await (await _connector.SaveAsync(default)).SerializeAsync(_fileSystem, _connectorFile, true, default);
 		}
 	}
 

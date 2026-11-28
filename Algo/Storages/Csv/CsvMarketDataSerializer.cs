@@ -30,26 +30,43 @@ class CsvMetaInfo(DateTime date, Encoding encoding, Func<FastCsvReader, object> 
 	{
 	}
 
-	public override void Read(Stream stream)
+	public override async ValueTask ReadAsync(Stream stream, CancellationToken cancellationToken)
 	{
-		Do.Invariant(() =>
+		await Do.InvariantAsync(async () =>
 		{
 			var count = 0;
 
 			var firstTimeRead = false;
 			string lastLine = null;
 
-			var reader = stream.CreateCsvReader(_encoding);
+			// The incremental flag sits far to the right of the row and rows written by older
+			// versions may not carry that column at all, so it is probed on the last row only -
+			// which is the single case where the row text has to be kept while scanning.
+			var keepLastLine = readIncrementalOnly is not null;
 
-			while (reader.NextLine())
+			using var reader = stream.CreateCsvReader(_encoding);
+
+			while (await reader.NextLineAsync(cancellationToken))
 			{
-				lastLine = reader.CurrentLine;
+				if (keepLastLine)
+					lastLine = reader.CurrentLine;
+
+				// The reader is forward-only, so the times and the id are taken from this single
+				// pass: materializing every row and re-parsing the last one through a second
+				// reader cost a string per row plus that reader's own buffers per file.
+				var time = reader.ReadTime(Date);
 
 				if (!firstTimeRead)
 				{
-					FirstTime = reader.ReadTime(Date);
+					FirstTime = time;
 					firstTimeRead = true;
 				}
+
+				LastTime = time;
+
+				// the id column is present on every row, so the last read value simply survives the loop
+				if (readId is not null)
+					_lastId = readId(reader);
 
 				count++;
 			}
@@ -58,14 +75,15 @@ class CsvMetaInfo(DateTime date, Encoding encoding, Func<FastCsvReader, object> 
 
 			if (lastLine != null)
 			{
-				reader = new FastCsvReader(lastLine, StringHelper.RN);
+				using var lastLineReader = new FastCsvReader(lastLine, StringHelper.RN);
 
-				if (!reader.NextLine())
+				if (!await lastLineReader.NextLineAsync(cancellationToken))
 					throw new InvalidOperationException();
 
-				LastTime = reader.ReadTime(Date);
-				_lastId = readId?.Invoke(reader);
-				IncrementalOnly = readIncrementalOnly?.Invoke(reader);
+				// the flag is read relative to the columns the time occupies
+				lastLineReader.ReadTime(Date);
+
+				IncrementalOnly = readIncrementalOnly(lastLineReader);
 			}
 
 			stream.Position = 0;
@@ -78,6 +96,7 @@ class CsvMetaInfo(DateTime date, Encoding encoding, Func<FastCsvReader, object> 
 /// </summary>
 /// <typeparam name="TData">Data type.</typeparam>
 public abstract class CsvMarketDataSerializer<TData> : IMarketDataSerializer<TData>
+	where TData : IServerTimeMessage
 {
 	/// <summary>
 	/// Initializes a new instance of the <see cref="CsvMarketDataSerializer{T}"/>.
@@ -132,14 +151,9 @@ public abstract class CsvMarketDataSerializer<TData> : IMarketDataSerializer<TDa
 		return new CsvMetaInfo(date, Encoding, null);
 	}
 
-	void IMarketDataSerializer.Serialize(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo)
+	ValueTask IMarketDataSerializer.SerializeAsync(Stream stream, IEnumerable data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
-		Serialize(stream, data.Cast<TData>(), metaInfo);
-	}
-
-	IEnumerable IMarketDataSerializer.Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
-	{
-		return Deserialize(stream, metaInfo);
+		return SerializeAsync(stream, data.Cast<TData>(), metaInfo, cancellationToken);
 	}
 
 	/// <summary>
@@ -148,24 +162,19 @@ public abstract class CsvMarketDataSerializer<TData> : IMarketDataSerializer<TDa
 	/// <param name="stream">Data stream.</param>
 	/// <param name="data">Data.</param>
 	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	public virtual void Serialize(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public virtual ValueTask SerializeAsync(Stream stream, IEnumerable<TData> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
-		Do.Invariant(() =>
+		return Do.InvariantAsync(async () =>
 		{
-			var writer = stream.CreateCsvWriter(Encoding);
+			using var writer = stream.CreateCsvWriter(Encoding);
 
-			try
+			foreach (var item in data)
 			{
-				foreach (var item in data)
-				{
-					Write(writer, item, metaInfo);
-				}
+				await WriteAsync(writer, item, metaInfo, cancellationToken);
+				metaInfo.LastTime = item.ServerTime;
 			}
-			finally
-			{
-				writer.Flush();
-			}
-		});
+		}).AsValueTask();
 	}
 
 	/// <summary>
@@ -174,33 +183,52 @@ public abstract class CsvMarketDataSerializer<TData> : IMarketDataSerializer<TDa
 	/// <param name="writer">CSV writer.</param>
 	/// <param name="data">Data.</param>
 	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	protected abstract void Write(CsvFileWriter writer, TData data, IMarketDataMetaInfo metaInfo);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	protected abstract ValueTask WriteAsync(CsvFileWriter writer, TData data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken);
 
-	private class CsvEnumerator(CsvMarketDataSerializer<TData> serializer, FastCsvReader reader, IMarketDataMetaInfo metaInfo) : SimpleEnumerator<TData>
+	private readonly struct CsvAsyncEnumerable(CsvMarketDataSerializer<TData> serializer, Stream stream, IMarketDataMetaInfo metaInfo) : IAsyncEnumerable<TData>
 	{
+		private class CsvEnumerator(CsvMarketDataSerializer<TData> serializer, FastCsvReader reader, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken) : IAsyncEnumerator<TData>
+		{
+			private readonly CsvMarketDataSerializer<TData> _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
+			private readonly FastCsvReader _reader = reader ?? throw new ArgumentNullException(nameof(reader));
+			private readonly IMarketDataMetaInfo _metaInfo = metaInfo ?? throw new ArgumentNullException(nameof(metaInfo));
+			private readonly CancellationToken _cancellationToken = cancellationToken;
+			private TData _current;
+            TData IAsyncEnumerator<TData>.Current => _current;
+
+			ValueTask IAsyncDisposable.DisposeAsync()
+			{
+				_current = default;
+				_reader.Dispose();
+				return default;
+			}
+
+			async ValueTask<bool> IAsyncEnumerator<TData>.MoveNextAsync()
+			{
+				var retVal = await _reader.NextLineAsync(_cancellationToken);
+
+				if (retVal)
+					_current = _serializer.Read(_reader, _metaInfo);
+
+				return retVal;
+			}
+		}
+
 		private readonly CsvMarketDataSerializer<TData> _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
-		private readonly FastCsvReader _reader = reader ?? throw new ArgumentNullException(nameof(reader));
+		private readonly Stream _stream = stream ?? throw new ArgumentNullException(nameof(stream));
 		private readonly IMarketDataMetaInfo _metaInfo = metaInfo ?? throw new ArgumentNullException(nameof(metaInfo));
 
-		public override bool MoveNext()
+		IAsyncEnumerator<TData> IAsyncEnumerable<TData>.GetAsyncEnumerator(CancellationToken cancellationToken)
 		{
-			var retVal = _reader.NextLine();
-
-			if (retVal)
-				Current = _serializer.Read(_reader, _metaInfo);
-
-			return retVal;
+			var reader = _stream.CreateCsvReader(_serializer.Encoding);
+			return new CsvEnumerator(_serializer, reader, _metaInfo, cancellationToken);
 		}
 	}
 
-	/// <summary>
-	/// To load data from the stream.
-	/// </summary>
-	/// <param name="stream">The stream.</param>
-	/// <param name="metaInfo">Meta-information on data for one day.</param>
-	/// <returns>Data.</returns>
-	public virtual IEnumerable<TData> Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
-		=> new SimpleEnumerable<TData>(() => new CsvEnumerator(this, stream.CreateCsvReader(Encoding), metaInfo));
+	/// <inheritdoc />
+	public virtual IAsyncEnumerable<TData> DeserializeAsync(Stream stream, IMarketDataMetaInfo metaInfo)
+		=> new CsvAsyncEnumerable(this, stream, metaInfo);
 
 	/// <summary>
 	/// Read data from the specified reader.

@@ -1,4 +1,4 @@
-namespace StockSharp.Algo;
+﻿namespace StockSharp.Algo;
 
 /// <summary>
 /// Extension class for <see cref="IMarketRule"/>.
@@ -59,7 +59,7 @@ public static partial class MarketRuleHelper
 		}
 	}
 
-	private class ConnectionLostRule : ConnectorRule<Tuple<IMessageAdapter, Exception>>
+	private class ConnectionLostRule : ConnectorRule<(IMessageAdapter, Exception)>
 	{
 		public ConnectionLostRule(IConnector connector)
 			: base(connector)
@@ -70,7 +70,7 @@ public static partial class MarketRuleHelper
 
 		private void OnConnectionErrorEx(IMessageAdapter adapter, Exception error)
 		{
-			Activate(Tuple.Create(adapter, error));
+			Activate((adapter, error));
 		}
 
 		protected override void DisposeManaged()
@@ -105,7 +105,7 @@ public static partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="connector">The connection to be traced for state.</param>
 	/// <returns>Rule.</returns>
-	public static MarketRule<IConnector, Tuple<IMessageAdapter, Exception>> WhenConnectionLost(this IConnector connector)
+	public static MarketRule<IConnector, (IMessageAdapter adapter, Exception error)> WhenConnectionLost(this IConnector connector)
 	{
 		return new ConnectionLostRule(connector);
 	}
@@ -119,6 +119,7 @@ public static partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="rule">Rule.</param>
 	/// <returns>Rule.</returns>
+	[Obsolete("Use overload with container parameter.")]
 	public static IMarketRule Apply(this IMarketRule rule)
 	{
 		if (rule == null)
@@ -141,7 +142,12 @@ public static partial class MarketRuleHelper
 		if (container == null)
 			throw new ArgumentNullException(nameof(container));
 
-		container.Rules.Add(rule);
+		// The rule stays alive for whoever built it - it is already subscribed to its source - so a
+		// container that would not take it puts it to sleep instead: an event arriving afterwards
+		// belongs to no one and must not act.
+		if (!container.Rules.TryRegister(rule))
+			rule.IsSuspended = true;
+
 		return rule;
 	}
 
@@ -152,6 +158,7 @@ public static partial class MarketRuleHelper
 	/// <typeparam name="TArg">The type of argument, accepted by the rule.</typeparam>
 	/// <param name="rule">Rule.</param>
 	/// <returns>Rule.</returns>
+	[Obsolete("Use overload with container parameter.")]
 	public static MarketRule<TToken, TArg> Apply<TToken, TArg>(this MarketRule<TToken, TArg> rule)
 	{
 		return rule.Apply(DefaultRuleContainer);
@@ -183,7 +190,7 @@ public static partial class MarketRuleHelper
 
 		container.AddRuleLog(LogLevels.Debug, rule, LocalizedStrings.Activation);
 
-		List<IMarketRule> removedRules = null;
+		var removedRules = new List<IMarketRule>();
 
 		// mika
 		// проверяем правило, так как оно могло быть удалено параллельным потоком
@@ -197,16 +204,13 @@ public static partial class MarketRuleHelper
 			if (process())
 			{
 				container.Rules.Remove(rule);
-				removedRules = [rule];
+				removedRules.Add(rule);
 			}
 		}
 		finally
 		{
 			rule.IsActive = false;
 		}
-
-		if (removedRules == null)
-			return;
 
 		if (rule.ExclusiveRules.Count > 0)
 		{
@@ -265,12 +269,14 @@ public static partial class MarketRuleHelper
 	/// <summary>
 	/// The container of rules, which will be applied by default to all rules, not included into strategy.
 	/// </summary>
+	[Obsolete("Use exact container.")]
 	public static readonly IMarketRuleContainer DefaultRuleContainer = new MarketRuleContainer();
 
 	/// <summary>
 	/// To process rules in suspended mode (for example, create several rules and start them up simultaneously). After completion of method operation all rules, attached to the container resume their activity.
 	/// </summary>
 	/// <param name="action">The action to be processed at suspended rules. For example, to add several rules simultaneously.</param>
+	[Obsolete]
 	public static void SuspendRules(Action action)
 	{
 		DefaultRuleContainer.SuspendRules(action);
@@ -321,10 +327,7 @@ public static partial class MarketRuleHelper
 		var isRemoved = false;
 
 		if ((!checkCanFinish && !rule.IsActive && rule.IsReady) || rule.CanFinish())
-		{
-			container.Rules.Remove(rule);
-			isRemoved = true;
-		}
+			isRemoved = container.Rules.Remove(rule);
 
 		if (isRemoved)
 		{
@@ -348,7 +351,7 @@ public static partial class MarketRuleHelper
 		if (rule == null)
 			throw new ArgumentNullException(nameof(rule));
 
-		if (container.TryRemoveRule(rule))
+		if (container.TryRemoveRule(rule, false))
 		{
 			if (rule.ExclusiveRules.Count > 0)
 			{
@@ -456,7 +459,7 @@ public static partial class MarketRuleHelper
 			remove => Container.Log -= value;
 		}
 
-		DateTime ILogSource.CurrentTimeUtc => Container.CurrentTimeUtc;
+		DateTime ILogSource.CurrentTime => Container.CurrentTime;
 
 		bool ILogSource.IsRoot => Container.IsRoot;
 
@@ -464,25 +467,24 @@ public static partial class MarketRuleHelper
 
 		void ILogReceiver.AddLog(LogMessage message)
 		{
-			Container.AddLog(new LogMessage(Container, message.TimeUtc, message.Level, () => message.Message));
+			Container.AddLog(new LogMessage(Container, message.Time, message.Level, () => message.Message));
 		}
 
 		#region Implementation of IMarketRuleContainer
 
 		ProcessStates IMarketRuleContainer.ProcessState => Container.ProcessState;
+		IMarketRuleList IMarketRuleContainer.Rules => throw new NotSupportedException();
+
+		public bool IsRulesSuspended => Container.IsRulesSuspended;
 
 		void IMarketRuleContainer.ActivateRule(IMarketRule rule, Func<bool> process)
 		{
-			process();
+			if (!IsRulesSuspended)
+				process();
 		}
-
-		bool IMarketRuleContainer.IsRulesSuspended => Container.IsRulesSuspended;
-
+		
 		void IMarketRuleContainer.SuspendRules() => throw new NotSupportedException();
-
 		void IMarketRuleContainer.ResumeRules() => throw new NotSupportedException();
-
-		IMarketRuleList IMarketRuleContainer.Rules => throw new NotSupportedException();
 
 		#endregion
 
@@ -496,7 +498,13 @@ public static partial class MarketRuleHelper
 	{
 		protected override IMarketRule Init(IMarketRule rule)
 		{
-			return rule.Do(arg => Activate(arg));
+			return rule.Do(arg =>
+			{
+				if (IsRulesSuspended)
+					return;
+
+				Activate(arg);
+			});
 		}
 	}
 
@@ -504,7 +512,13 @@ public static partial class MarketRuleHelper
 	{
 		protected override IMarketRule Init(IMarketRule rule)
 		{
-			return ((MarketRule<TToken, TArg>)rule).Do(a => Activate(a));
+			return ((MarketRule<TToken, TArg>)rule).Do(a =>
+			{
+				if (IsRulesSuspended)
+					return;
+
+				Activate(a);
+			});
 		}
 	}
 
@@ -523,9 +537,12 @@ public static partial class MarketRuleHelper
 		{
 			return rule.Do(a =>
 			{
+				if (IsRulesSuspended)
+					return;
+
 				var canActivate = false;
 
-				lock (_nonActivatedRules.SyncRoot)
+				using (_nonActivatedRules.EnterScope())
 				{
 					if (_nonActivatedRules.Remove(rule))
 					{
@@ -557,9 +574,12 @@ public static partial class MarketRuleHelper
 		{
 			return ((MarketRule<TToken, TArg>)rule).Do(a =>
 			{
+				if (IsRulesSuspended)
+					return;
+
 				var canActivate = false;
 
-				lock (_nonActivatedRules.SyncRoot)
+				using (_nonActivatedRules.EnterScope())
 				{
 					if (_nonActivatedRules.Remove(rule))
 					{
@@ -692,7 +712,7 @@ public static partial class MarketRuleHelper
 	///// <param name="rule">Правило.</param>
 	///// <param name="syncToken">Объект синхронизации. Если значение равно <see langword="null"/>, то правило рассинхронизовывается.</param>
 	///// <returns>Правило.</returns>
-	//public static TRule Sync<TRule>(this TRule rule, SyncObject syncToken)
+	//public static TRule Sync<TRule>(this TRule rule, Lock syncToken)
 	//	where TRule : IMarketRule
 	//{
 	//	return rule.Modify(r => r.SyncRoot = syncToken);

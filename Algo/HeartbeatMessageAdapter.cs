@@ -1,4 +1,4 @@
-namespace StockSharp.Algo;
+﻿namespace StockSharp.Algo;
 
 /// <summary>
 /// The messages adapter controlling the connection.
@@ -22,30 +22,36 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 		}
 	}
 
-	private const ConnectionStates _none = (ConnectionStates)(-1);
-
-	private readonly SyncObject _timeSync = new();
+	private readonly AsyncLock _sync = new();
 	private readonly TimeMessage _timeMessage = new() { OfflineMode = MessageOfflineModes.Ignore };
 
 	private readonly ReConnectionSettings _reConnectionSettings;
+	private readonly IHeartbeatManagerState _state;
 
-	private ConnectionStates _currState = _none;
-	private ConnectionStates _prevState = _none;
+	private ControllablePeriodicTimer _timer;
 
-	private int _connectingAttemptCount;
-	private TimeSpan _connectionTimeOut;
-	private Timer _timer;
-	private bool _canSendTime;
-	private bool _isFirstTimeConnect = true;
-	private bool _suppressDisconnectError;
+	// When a message last went down the link. The other side hears only what is sent to it, so this,
+	// not what arrives, is what the probe interval is counted from.
+	private DateTime _lastSentTime;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="HeartbeatMessageAdapter"/>.
 	/// </summary>
 	/// <param name="innerAdapter">Underlying adapter.</param>
 	public HeartbeatMessageAdapter(IMessageAdapter innerAdapter)
+		: this(innerAdapter, new HeartbeatManagerState())
+	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="HeartbeatMessageAdapter"/> with explicit state.
+	/// </summary>
+	/// <param name="innerAdapter">Underlying adapter.</param>
+	/// <param name="state">State storage.</param>
+	public HeartbeatMessageAdapter(IMessageAdapter innerAdapter, IHeartbeatManagerState state)
 		: base(innerAdapter)
 	{
+		_state = state ?? throw new ArgumentNullException(nameof(state));
 		_reConnectionSettings = ReConnectionSettings;
 		_timeMessage.Adapter = this;
 	}
@@ -56,7 +62,7 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 	public bool SuppressReconnectingErrors { get; set; }
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
@@ -69,36 +75,36 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 
 				if (connectMsg.IsOk())
 				{
-					isRestored = _currState == ConnectionStates.Connecting && (_prevState == ConnectionStates.Failed || _prevState == ConnectionStates.Reconnecting);
+					isRestored = _state.CurrentState == ConnectionStates.Connecting && (_state.PreviousState == ConnectionStates.Failed || _state.PreviousState == ConnectionStates.Reconnecting);
 
-					lock (_timeSync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						_prevState = _currState = ConnectionStates.Connected;
+						_state.PreviousState = _state.CurrentState = ConnectionStates.Connected;
 
-						_connectionTimeOut = _reConnectionSettings.Interval;
-						_connectingAttemptCount = _reConnectionSettings.ReAttemptCount;
+						_state.ConnectionTimeOut = _reConnectionSettings.Interval;
+						_state.ConnectingAttemptCount = _reConnectionSettings.ReAttemptCount;
 					}
 				}
 				else
 				{
-					lock (_timeSync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						if (_connectingAttemptCount != 0)
+						if (_state.ConnectingAttemptCount != 0)
 						{
-							isReconnectionStarted = _prevState == ConnectionStates.Connected;
+							isReconnectionStarted = _state.PreviousState == ConnectionStates.Connected;
 
-							_prevState = _currState == ConnectionStates.Connected
+							_state.PreviousState = _state.CurrentState == ConnectionStates.Connected
 								? ConnectionStates.Reconnecting
 								: ConnectionStates.Failed;
 
-							_currState = ConnectionStates.Reconnecting;
+							_state.CurrentState = ConnectionStates.Reconnecting;
 							isReconnecting = true;
 						}
 						else
-							_prevState = _currState = ConnectionStates.Failed;
+							_state.PreviousState = _state.CurrentState = ConnectionStates.Failed;
 					}
 
-					this.AddLog(LogLevels.Warning, () => $"RCM: got error, new state={_currState}\n{connectMsg.Error}");
+					this.AddLog(LogLevels.Warning, () => $"RCM: got error, new state={_state.CurrentState}\n{connectMsg.Error}");
 				}
 
 				if (isRestored)
@@ -106,18 +112,18 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 					LogInfo(LocalizedStrings.ConnectionRestored);
 
 					if (SuppressReconnectingErrors)
-						RaiseNewOutMessage(new ConnectionRestoredMessage { IsResetState = true, Adapter = message.Adapter });
+						await RaiseNewOutMessageAsync(new ConnectionRestoredMessage { IsResetState = true, Adapter = message.Adapter }, cancellationToken);
 					else
-						RaiseNewOutMessage(new RestoredConnectMessage { Adapter = message.Adapter });
+						await RaiseNewOutMessageAsync(new RestoredConnectMessage { Adapter = message.Adapter }, cancellationToken);
 				}
 				else
 				{
 					if (connectMsg.IsOk() || !SuppressReconnectingErrors || !isReconnecting)
-						base.OnInnerAdapterNewOutMessage(message);
+						await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 					else if (isReconnectionStarted)
 					{
 						LogInfo(LocalizedStrings.Reconnecting);
-						base.OnInnerAdapterNewOutMessage(new ConnectionLostMessage { IsResetState = true, Adapter = message.Adapter });
+						await base.OnInnerAdapterNewOutMessageAsync(new ConnectionLostMessage { IsResetState = true, Adapter = message.Adapter }, cancellationToken);
 					}
 				}
 
@@ -129,53 +135,62 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 
 				if (disconnectMsg.IsOk())
 				{
-					lock (_timeSync)
-						_prevState = _currState = ConnectionStates.Disconnected;
+					using (await _sync.LockAsync(cancellationToken))
+						_state.PreviousState = _state.CurrentState = ConnectionStates.Disconnected;
 				}
 				else
 				{
-					lock (_timeSync)
+					Message errorMsg = null;
+
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						if (_suppressDisconnectError)
+						if (_state.SuppressDisconnectError)
 						{
-							_suppressDisconnectError = false;
-							RaiseNewOutMessage(disconnectMsg.Error.ToErrorMessage());
+							_state.SuppressDisconnectError = false;
+							errorMsg = disconnectMsg.Error.ToErrorMessage();
 							disconnectMsg.Error = null;
 						}
 					}
+
+					if (errorMsg != null)
+						await RaiseNewOutMessageAsync(errorMsg, cancellationToken);
 				}
 
-				base.OnInnerAdapterNewOutMessage(message);
+				await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 				break;
 			}
 
 			default:
-				base.OnInnerAdapterNewOutMessage(message);
+				await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 				break;
 		}
 	}
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
+		// The probe is not traffic: counting it would keep the link looking busy for ever.
+		if (message != _timeMessage)
+			_lastSentTime = CurrentTime;
+
 		var isStartTimer = false;
 
 		switch (message.Type)
 		{
 			case MessageTypes.Reset:
 			{
-				_prevState = _none;
+				_state.PreviousState = HeartbeatManagerState.None;
 
-				lock (_timeSync)
+				using (await _sync.LockAsync(cancellationToken))
 				{
-					_currState = _none;
+					_state.CurrentState = HeartbeatManagerState.None;
 
 					StopTimer();
 
-					_connectingAttemptCount = 0;
-					_connectionTimeOut = default;
-					_canSendTime = false;
-					_suppressDisconnectError = false;
+					_state.ConnectingAttemptCount = 0;
+					_state.ConnectionTimeOut = default;
+					_state.CanSendTime = false;
+					_state.SuppressDisconnectError = false;
 				}
 
 				break;
@@ -183,19 +198,19 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 
 			case MessageTypes.Connect:
 			{
-				if (_isFirstTimeConnect)
-					_isFirstTimeConnect = false;
+				if (_state.IsFirstTimeConnect)
+					_state.IsFirstTimeConnect = false;
 				else
-					base.OnSendInMessage(new ResetMessage());
+					await base.OnSendInMessageAsync(new ResetMessage(), cancellationToken);
 
-				lock (_timeSync)
+				using (await _sync.LockAsync(cancellationToken))
 				{
-					_currState = ConnectionStates.Connecting;
+					_state.CurrentState = ConnectionStates.Connecting;
 
-					if (_prevState == _none)
+					if (_state.PreviousState == HeartbeatManagerState.None)
 					{
-						_connectionTimeOut = _reConnectionSettings.TimeOutInterval;
-						_connectingAttemptCount = _reConnectionSettings.AttemptCount;
+						_state.ConnectionTimeOut = _reConnectionSettings.TimeOutInterval;
+						_state.ConnectingAttemptCount = _reConnectionSettings.AttemptCount;
 					}
 
 					isStartTimer = true;
@@ -205,15 +220,15 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 			}
 			case MessageTypes.Disconnect:
 			{
-				lock (_timeSync)
+				using (await _sync.LockAsync(cancellationToken))
 				{
-					_suppressDisconnectError = _timer != null;
+					_state.SuppressDisconnectError = _timer != null;
 
-					_currState = ConnectionStates.Disconnecting;
-					_connectionTimeOut = _reConnectionSettings.TimeOutInterval;
+					_state.CurrentState = ConnectionStates.Disconnecting;
+					_state.ConnectionTimeOut = _reConnectionSettings.TimeOutInterval;
 
 					StopTimer();
-					_canSendTime = false;
+					_state.CanSendTime = false;
 				}
 
 				break;
@@ -223,10 +238,10 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 			{
 				if (_timeMessage == message)
 				{
-					lock (_timeSync)
+					using (await _sync.LockAsync(cancellationToken))
 					{
-						if (_currState is ConnectionStates.Disconnecting or ConnectionStates.Disconnected)
-							return true;
+						if (_state.CurrentState is ConnectionStates.Disconnecting or ConnectionStates.Disconnected)
+							return;
 					}
 				}
 
@@ -235,33 +250,34 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 
 			case ExtendedMessageTypes.Reconnect:
 			{
-				return OnSendInMessage(new ConnectMessage());
+				await OnSendInMessageAsync(new ConnectMessage(), cancellationToken);
+				return;
 			}
 		}
 
 		try
 		{
-			var result = base.OnSendInMessage(message);
+			await base.OnSendInMessageAsync(message, cancellationToken);
 
-			lock (_timeSync)
+			using (await _sync.LockAsync(cancellationToken))
 			{
-				if (isStartTimer && (_currState == ConnectionStates.Connecting || _currState == ConnectionStates.Connected))
-					StartTimer();
+				if (isStartTimer && (_state.CurrentState == ConnectionStates.Connecting || _state.CurrentState == ConnectionStates.Connected))
+					StartTimer(cancellationToken);
 			}
 
-			return result;
+			return;
 		}
 		finally
 		{
 			if (message == _timeMessage)
 			{
-				lock (_timeSync)
-					_canSendTime = true;
+				using (await _sync.LockAsync(cancellationToken))
+					_state.CanSendTime = true;
 			}
 		}
 	}
 
-	private void StartTimer()
+	private void StartTimer(CancellationToken cancellationToken)
 	{
 		if (_timer != null)
 			return;
@@ -270,66 +286,69 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 		var heartbeat = HeartbeatInterval;
 		var needHeartbeat = heartbeat > TimeSpan.Zero;
 
-		var time = CurrentTimeUtc;
+		var time = CurrentTime;
 		var lastHeartBeatTime = time;
 
-		var sync = new SyncObject();
+		_lastSentTime = time;
+
+		var sync = new Lock();
 		var isProcessing = false;
 
 		if (needHeartbeat)
 		{
-			_canSendTime = true;
+			_state.CanSendTime = true;
 			period = period.Min(heartbeat);
 		}
 
 		var outMsgIntervalInitial = TimeSpan.FromSeconds(5);
 		var outMsgInterval = outMsgIntervalInitial;
 
-		_timer = ThreadingHelper
-		    .Timer(() =>
-		    {
-			    lock (sync)
-			    {
-				    if (isProcessing)
-					    return;
+		_timer = AsyncHelper
+			.CreatePeriodicTimer(async () =>
+			{
+				using (sync.EnterScope())
+				{
+					if (isProcessing)
+						return;
 
-				    isProcessing = true;
-			    }
+					isProcessing = true;
+				}
 
-			    try
-			    {
-				    var now = CurrentTimeUtc;
-				    var diff = now - time;
+				try
+				{
+					var now = CurrentTime;
+					var diff = now - time;
 
-				    if (needHeartbeat && (now - lastHeartBeatTime) >= heartbeat)
-				    {
-					    ProcessHeartbeat();
-					    lastHeartBeatTime = now;
-				    }
+					if (needHeartbeat && (now - lastHeartBeatTime) >= heartbeat)
+					{
+						await ProcessHeartbeat(cancellationToken);
+						lastHeartBeatTime = now;
+					}
 
-				    ProcessReconnection(diff);
+					await ProcessReconnection(diff, cancellationToken);
 
 					outMsgInterval -= diff;
 
 					if (outMsgInterval <= TimeSpan.Zero)
 					{
 						outMsgInterval = outMsgIntervalInitial;
-						RaiseNewOutMessage(new TimeMessage { LocalTime = CurrentTimeUtc });
+						await RaiseNewOutMessageAsync(new TimeMessage { LocalTime = CurrentTime }, cancellationToken);
 					}
 
-				    time = now;
-			    }
-			    catch (Exception ex)
-			    {
-				    this.AddErrorLog(ex);
-			    }
-			    finally
-			    {
-				    lock (sync)
-					    isProcessing = false;
-			    }
-		    })
-		    .Interval(period.Min(outMsgIntervalInitial).Max(TimeSpan.FromSeconds(1)));
+					time = now;
+				}
+				catch (Exception ex)
+				{
+					if (!cancellationToken.IsCancellationRequested)
+						this.AddErrorLog(ex);
+				}
+				finally
+				{
+					using (sync.EnterScope())
+						isProcessing = false;
+				}
+			})
+			.Start(period.Min(outMsgIntervalInitial).Max(TimeSpan.FromSeconds(1)), cancellationToken: cancellationToken);
 	}
 
 	private void StopTimer()
@@ -341,50 +360,56 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 		_timer = null;
 	}
 
-	private void ProcessReconnection(TimeSpan diff)
+	/// <summary>
+	/// Process reconnection logic.
+	/// </summary>
+	/// <param name="diff">Time elapsed since last check.</param>
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Task.</returns>
+	public async ValueTask ProcessReconnection(TimeSpan diff, CancellationToken cancellationToken)
 	{
-		switch (_currState)
+		switch (_state.CurrentState)
 		{
 			case ConnectionStates.Disconnecting:
 			case ConnectionStates.Connecting:
 			{
-				_connectionTimeOut -= diff;
+				_state.ConnectionTimeOut -= diff;
 
-				if (_connectionTimeOut <= TimeSpan.Zero)
+				if (_state.ConnectionTimeOut <= TimeSpan.Zero)
 				{
-					LogWarning("RCM: Connecting Timeout Left {0}.", _connectionTimeOut);
+					LogWarning("RCM: Connecting Timeout Left {0}.", _state.ConnectionTimeOut);
 
-					switch (_currState)
+					switch (_state.CurrentState)
 					{
 						case ConnectionStates.Connecting:
-							if (!SuppressReconnectingErrors || _connectingAttemptCount == 0)
-								RaiseNewOutMessage(new ConnectMessage { Error = new TimeoutException(LocalizedStrings.ConnectionTimeout) });
+							if (!SuppressReconnectingErrors || _state.ConnectingAttemptCount == 0)
+								await RaiseNewOutMessageAsync(new ConnectMessage { Error = new TimeoutException(LocalizedStrings.ConnectionTimeout) }, cancellationToken);
 							break;
 						case ConnectionStates.Disconnecting:
-							RaiseNewOutMessage(new DisconnectMessage { Error = new TimeoutException(LocalizedStrings.DisconnectTimeout) });
+							await RaiseNewOutMessageAsync(new DisconnectMessage { Error = new TimeoutException(LocalizedStrings.DisconnectTimeout) }, cancellationToken);
 							break;
 					}
 
-					if (_prevState != _none)
+					if (_state.PreviousState != HeartbeatManagerState.None)
 					{
 						LogInfo("RCM: Connecting AttemptError.");
 
-						lock (_timeSync)
-							_currState = _prevState;
+						using (await _sync.LockAsync(cancellationToken))
+							_state.CurrentState = _state.PreviousState;
 					}
 					else
 					{
-						if (_currState == ConnectionStates.Connecting && _connectingAttemptCount != 0)
+						if (_state.CurrentState == ConnectionStates.Connecting && _state.ConnectingAttemptCount != 0)
 						{
-							lock (_timeSync)
-								_currState = ConnectionStates.Reconnecting;
+							using (await _sync.LockAsync(cancellationToken))
+								_state.CurrentState = ConnectionStates.Reconnecting;
 
-							LogInfo("RCM: To Reconnecting Attempts {0} Timeout {1}.", _connectingAttemptCount, _connectionTimeOut);
+							LogInfo("RCM: To Reconnecting Attempts {0} Timeout {1}.", _state.ConnectingAttemptCount, _state.ConnectionTimeOut);
 						}
 						else
 						{
-							lock (_timeSync)
-								_currState = _none;
+							using (await _sync.LockAsync(cancellationToken))
+								_state.CurrentState = HeartbeatManagerState.None;
 						}
 					}
 				}
@@ -393,36 +418,36 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 			}
 			case ConnectionStates.Reconnecting:
 			{
-				if (_connectingAttemptCount == 0)
+				if (_state.ConnectingAttemptCount == 0)
 				{
-					LogWarning("RCM: Reconnecting attempts {0} PrevState {1}.", _connectingAttemptCount, FormatState(_prevState));
+					LogWarning("RCM: Reconnecting attempts {0} PrevState {1}.", _state.ConnectingAttemptCount, FormatState(_state.PreviousState));
 
-					lock (_timeSync)
-						_currState = _none;
+					using (await _sync.LockAsync(cancellationToken))
+						_state.CurrentState = HeartbeatManagerState.None;
 
 					break;
 				}
 
-				_connectionTimeOut -= diff;
+				_state.ConnectionTimeOut -= diff;
 
-				if (_connectionTimeOut > TimeSpan.Zero)
+				if (_state.ConnectionTimeOut > TimeSpan.Zero)
 					break;
 
-				if (_reConnectionSettings.WorkingTime.IsTradeTime(CurrentTimeUtc, out _, out _))
+				if (_reConnectionSettings.WorkingTime.IsWorkingTime(CurrentTime, out _, out _))
 				{
-					LogInfo("RCM: To Connecting. CurrState {0} PrevState {1} Attempts {2}.", FormatState(_currState), FormatState(_prevState), _connectingAttemptCount);
+					LogInfo("RCM: To Connecting. CurrState {0} PrevState {1} Attempts {2}.", FormatState(_state.CurrentState), FormatState(_state.PreviousState), _state.ConnectingAttemptCount);
 
-					if (_connectingAttemptCount != -1)
-						_connectingAttemptCount--;
+					if (_state.ConnectingAttemptCount != -1)
+						_state.ConnectingAttemptCount--;
 
-					_connectionTimeOut = _reConnectionSettings.Interval;
+					_state.ConnectionTimeOut = _reConnectionSettings.Interval;
 
-					RaiseNewOutMessage(new ReconnectMessage().LoopBack(this));
+					await RaiseNewOutMessageAsync(new ReconnectMessage().LoopBack(this), cancellationToken);
 				}
 				else
 				{
-					LogWarning("RCM: Out of trade time. CurrState {0}.", FormatState(_currState));
-					_connectionTimeOut = TimeSpan.FromMinutes(1);
+					LogWarning("RCM: Out of trade time. CurrState {0}.", FormatState(_state.CurrentState));
+					_state.ConnectionTimeOut = TimeSpan.FromMinutes(1);
 				}
 
 				break;
@@ -437,7 +462,7 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 			case ConnectionStates.Reconnecting:
 				return LocalizedStrings.Reconnecting;
 
-			case _none:
+			case HeartbeatManagerState.None:
 				return LocalizedStrings.None;
 
 			default:
@@ -445,31 +470,46 @@ public class HeartbeatMessageAdapter : MessageAdapterWrapper
 		}
 	}
 
-	private void ProcessHeartbeat()
+	/// <summary>
+	/// Probes the connection once nothing has been sent down it for the heartbeat interval.
+	/// </summary>
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Task.</returns>
+	/// <remarks>
+	/// The probe is also what keeps the session alive for the other side, which hears only what is sent
+	/// to it: a message sent within the interval makes it unnecessary, data arriving does not.
+	/// </remarks>
+	public async ValueTask ProcessHeartbeat(CancellationToken cancellationToken)
 	{
-		lock (_timeSync)
+		var heartbeat = HeartbeatInterval;
+
+		if (heartbeat > TimeSpan.Zero && (CurrentTime - _lastSentTime) < heartbeat)
+			return;
+
+		using (await _sync.LockAsync(cancellationToken))
 		{
-			if (_currState != ConnectionStates.Connected && !InnerAdapter.HeartbeatBeforConnect)
+			if (_state.CurrentState != ConnectionStates.Connected && !InnerAdapter.HeartbeatBeforeConnect)
 				return;
 
-			if (!_canSendTime)
+			if (!_state.CanSendTime)
 				return;
 
-			_canSendTime = false;
+			_state.CanSendTime = false;
 		}
 
 		_timeMessage.LoopBack(this);
 		_timeMessage.TransactionId = TransactionIdGenerator.GetNextId();
 
-		RaiseNewOutMessage(_timeMessage);
+		await RaiseNewOutMessageAsync(_timeMessage, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="HeartbeatMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new HeartbeatMessageAdapter(InnerAdapter.TypedClone()) { SuppressReconnectingErrors = SuppressReconnectingErrors };
+		return new HeartbeatMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken)) { SuppressReconnectingErrors = SuppressReconnectingErrors };
 	}
 }

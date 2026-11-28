@@ -18,7 +18,7 @@ public interface IExchangeInfoProvider : IBoardMessageProvider
 	/// <summary>
 	/// Initialize the storage.
 	/// </summary>
-	void Init();
+	ValueTask InitAsync(CancellationToken cancellationToken);
 
 	/// <summary>
 	/// To get a board by the code.
@@ -103,8 +103,9 @@ public class InMemoryExchangeInfoProvider : IExchangeInfoProvider
 	public IEnumerable<Exchange> Exchanges => _exchanges.CachedValues;
 
 	/// <inheritdoc />
-	public virtual void Init()
+	public virtual ValueTask InitAsync(CancellationToken cancellationToken)
 	{
+		return default;
 	}
 
 	/// <inheritdoc />
@@ -134,7 +135,7 @@ public class InMemoryExchangeInfoProvider : IExchangeInfoProvider
 		if (board == null)
 			throw new ArgumentNullException(nameof(board));
 
-		lock (_boards.SyncRoot)
+		using (_boards.EnterScope())
 		{
 			var oldBoard = _boards.TryGetValue(board.Code);
 
@@ -153,7 +154,7 @@ public class InMemoryExchangeInfoProvider : IExchangeInfoProvider
 		if (exchange == null)
 			throw new ArgumentNullException(nameof(exchange));
 
-		lock (_exchanges.SyncRoot)
+		using (_exchanges.EnterScope())
 		{
 			var oldExchange = _exchanges.TryGetValue(exchange.Name);
 

@@ -92,7 +92,7 @@ public class RiskOrderFreqRule : RiskRule
 
 				if (time == default)
 				{
-					LogWarning("Time is null. Msg={0}", message);
+					//LogWarning("Time is null. Msg={0}", message);
 					return false;
 				}
 
@@ -101,19 +101,23 @@ public class RiskOrderFreqRule : RiskRule
 					_endTime = time + Interval;
 					_current = 1;
 
-					LogDebug("EndTime={0}", _endTime);
-					return false;
+					//LogDebug("EndTime={0}", _endTime);
+					if (_current < Count)
+						return false;
+
+					_endTime = null;
+					return true;
 				}
 
 				if (time < _endTime)
 				{
 					_current++;
 
-					LogDebug("Count={0} Msg={1}", _current, message);
+					//LogDebug("Count={0} Msg={1}", _current, message);
 
 					if (_current >= Count)
 					{
-						LogInfo("Count={0} EndTime={1}", _current, _endTime);
+						//LogInfo("Count={0} EndTime={1}", _current, _endTime);
 
 						_endTime = null;
 						return true;
@@ -124,7 +128,7 @@ public class RiskOrderFreqRule : RiskRule
 					_endTime = time + Interval;
 					_current = 1;
 
-					LogDebug("EndTime={0}", _endTime);
+					//LogDebug("EndTime={0}", _endTime);
 				}
 
 				return false;
@@ -135,18 +139,18 @@ public class RiskOrderFreqRule : RiskRule
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(Count), Count);
 		storage.SetValue(nameof(Interval), Interval);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		Count = storage.GetValue<int>(nameof(Count));
 		Interval = storage.GetValue<TimeSpan>(nameof(Interval));

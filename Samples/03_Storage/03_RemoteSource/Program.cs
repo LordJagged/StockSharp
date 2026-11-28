@@ -6,46 +6,28 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-using Ecng.Common;
-using Ecng.Configuration;
+using Ecng.IO;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Storages;
+using StockSharp.BinanceHistory;
 using StockSharp.BusinessEntities;
 using StockSharp.Configuration;
-using StockSharp.Finam;
 using StockSharp.Messages;
-using StockSharp.Web.Api.Client;
-using StockSharp.Web.Api.Interfaces;
 
 static class Program
 {
 	private static async Task Main()
 	{
 		var ct = CancellationToken.None;
+		var fs = Paths.FileSystem;
 
-		ICredentialsProvider credProvider = new DefaultCredentialsProvider();
-
-		string token;
-
-		if (!credProvider.TryLoad(out var credentials))
-		{
-			Console.WriteLine("Enter token (visit https://stocksharp.com/profile/ ):");
-			token = Console.ReadLine();
-		}
-		else
-			token = credentials.Token.UnSecure();
-
-		if (token.IsEmpty())
-			throw new InvalidOperationException("Token is empty.");
-
-		var webApiProvider = new ApiServiceProvider();
-		ConfigManager.RegisterService(webApiProvider.GetService<IInstrumentInfoService>(token));
+		// BinanceHistory is a free public source, no credentials are required.
 
 		var connector = new Connector();
 		connector.SubscriptionsOnConnect.Clear();
 
-		var messageAdapter = new FinamMessageAdapter(connector.TransactionIdGenerator);
+		var messageAdapter = new BinanceHistoryMessageAdapter(connector.TransactionIdGenerator);
 		connector.Adapter.InnerAdapters.Add(messageAdapter);
 		connector.Connect();
 
@@ -58,9 +40,9 @@ static class Program
 				Console.WriteLine(security1);
 			}
 		};
-		connector.Subscribe(new(new SecurityLookupMessage() { SecurityId = new() { SecurityCode = "SBER" }, SecurityType = SecurityTypes.Stock }));
-		var secId = "SBER@TQBR".ToSecurityId();
-		var security = connector.GetSecurity(secId);
+		var secId = Paths.HistoryDefaultSecurity.ToSecurityId();
+		connector.Subscribe(new(new SecurityLookupMessage() { SecurityId = new() { SecurityCode = secId.SecurityCode } }));
+		var security = await connector.GetSecurityAsync(secId, default);
 
 		Console.ReadLine();
 
@@ -85,11 +67,11 @@ static class Program
 
 		//---------------------------------------------------------------------------------------------
 		const string pathHistory = "Storage";
-		pathHistory.SafeDeleteDir();
+		fs.SafeDeleteDir(pathHistory);
 
 		var storageRegistry = new StorageRegistry
 		{
-			DefaultDrive = new LocalMarketDataDrive(pathHistory)
+			DefaultDrive = new LocalMarketDataDrive(Paths.FileSystem, pathHistory)
 		};
 
 		//------------------------------Save---------------------------------------------------

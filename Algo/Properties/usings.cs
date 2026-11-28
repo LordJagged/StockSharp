@@ -17,11 +17,16 @@ global using Ecng.Collections;
 global using Ecng.Serialization;
 global using Ecng.ComponentModel;
 global using Ecng.Logging;
+global using Ecng.Linq;
+global using Ecng.IO;
 
+global using Nito.AsyncEx;
+
+global using StockSharp.Configuration;
 global using StockSharp.Localization;
 global using StockSharp.Messages;
 global using StockSharp.BusinessEntities;
-global using StockSharp.Algo.Storages;
 global using StockSharp.Algo.Compilation;
+global using StockSharp.Algo.Storages;
 global using DataType = StockSharp.Messages.DataType;
 global using Extensions = StockSharp.Messages.Extensions;

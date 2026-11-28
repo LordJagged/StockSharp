@@ -5,7 +5,7 @@ using StockSharp.Algo.PnL;
 /// <summary>
 /// The statistics manager.
 /// </summary>
-public class StatisticManager : IStatisticManager
+public class StatisticManager : Disposable, IStatisticManager
 {
 	private class EquityParameterList : CachedSynchronizedSet<IStatisticParameter>
 	{
@@ -15,7 +15,7 @@ public class StatisticManager : IStatisticManager
 		{
 			get
 			{
-				lock (SyncRoot)
+				using (EnterScope())
 					return _pnlParams ??= [.. this.OfType<IPnLStatisticParameter>()];
 			}
 		}
@@ -26,7 +26,7 @@ public class StatisticManager : IStatisticManager
 		{
 			get
 			{
-				lock (SyncRoot)
+				using (EnterScope())
 					return _tradeParams ??= [.. this.OfType<ITradeStatisticParameter>()];
 			}
 		}
@@ -37,7 +37,7 @@ public class StatisticManager : IStatisticManager
 		{
 			get
 			{
-				lock (SyncRoot)
+				using (EnterScope())
 					return _positionParams ??= [.. this.OfType<IPositionStatisticParameter>()];
 			}
 		}
@@ -48,7 +48,7 @@ public class StatisticManager : IStatisticManager
 		{
 			get
 			{
-				lock (SyncRoot)
+				using (EnterScope())
 					return _orderParams ??= [.. this.OfType<IOrderStatisticParameter>()];
 			}
 		}
@@ -57,7 +57,7 @@ public class StatisticManager : IStatisticManager
 
 		public bool TryGetValue(StatisticParameterTypes type, out IStatisticParameter parameter)
 		{
-			lock (SyncRoot)
+			using (EnterScope())
 				return _dict.TryGetValue(type, out parameter);
 		}
 
@@ -125,9 +125,9 @@ public class StatisticManager : IStatisticManager
 		=> _parameters.OrderParams.ForEach(p => p.CancelFailed(fail));
 
 	void IStatisticManager.Reset()
-		=> _parameters.SyncDo(c => c.ForEach(p => p.Reset()));
+		=> _parameters.Cache.ForEach(p => p.Reset());
 
-	void IPersistable.Load(SettingsStorage storage)
+	async Task IAsyncPersistable.LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
 		foreach (var ps in storage.GetValue<IEnumerable<SettingsStorage>>(nameof(Parameters)))
 		{
@@ -137,17 +137,30 @@ public class StatisticManager : IStatisticManager
 				continue;
 
 			if (_parameters.TryGetValue(type.Value, out var p))
-				p.Load(ps);
+				await p.LoadAsync(ps, cancellationToken);
 		}
 	}
 
-	void IPersistable.Save(SettingsStorage storage)
+	async Task IAsyncPersistable.SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		storage.Set(nameof(Parameters), Parameters.Select(p =>
+		var parameters = new List<SettingsStorage>();
+
+		foreach (var p in Parameters)
 		{
-			var s = p.Save();
+			var s = await p.SaveAsync(cancellationToken);
 			s.Set(nameof(p.Type), (int)p.Type);
-			return s;
-		}).ToArray());
+			parameters.Add(s);
+		}
+
+		storage.Set(nameof(Parameters), parameters.ToArray());
+	}
+
+	/// <inheritdoc />
+	protected override void DisposeManaged()
+	{
+		foreach (var parameter in Parameters)
+			parameter.Dispose();
+
+		base.DisposeManaged();
 	}
 }

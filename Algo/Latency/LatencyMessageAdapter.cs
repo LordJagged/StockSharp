@@ -13,17 +13,17 @@ public class LatencyMessageAdapter(IMessageAdapter innerAdapter, ILatencyManager
 	private readonly ILatencyManager _latencyManager = latencyManager ?? throw new ArgumentNullException(nameof(latencyManager));
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		message.TryInitLocalTime(this);
 
 		_latencyManager.ProcessMessage(message);
 
-		return base.OnSendInMessage(message);
+		return base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (message.Type == MessageTypes.Execution)
 		{
@@ -38,15 +38,16 @@ public class LatencyMessageAdapter(IMessageAdapter innerAdapter, ILatencyManager
 			}
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		return base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="LatencyMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new LatencyMessageAdapter(InnerAdapter.TypedClone(), _latencyManager.Clone());
+		return new LatencyMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), await _latencyManager.CloneAsync(cancellationToken));
 	}
 }

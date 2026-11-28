@@ -3,16 +3,11 @@ namespace StockSharp.BusinessEntities;
 /// <summary>
 /// The main interface providing the connection to the trading systems.
 /// </summary>
-public interface IConnector : IMessageChannel, IPersistable, ILogReceiver,
+public interface IConnector : IMessageTransport, IAsyncPersistable, ILogReceiver,
 	IMarketDataProvider, ITransactionProvider, ISecurityProvider,
 	ISubscriptionProvider, ITimeProvider,
-	IPortfolioProvider, IPositionProvider
+	IPortfolioProvider, IPositionProvider, IAsyncDisposable
 {
-	/// <summary>
-	/// Message processed <see cref="Message"/>.
-	/// </summary>
-	event Action<Message> NewMessage;
-
 	/// <summary>
 	/// Connected.
 	/// </summary>
@@ -115,11 +110,28 @@ public interface IConnector : IMessageChannel, IPersistable, ILogReceiver,
 	/// </summary>
 	/// <param name="securityId">Security ID.</param>
 	/// <returns>Security.</returns>
+	[Obsolete("Use GetSecurityAsync instead.")]
 	Security GetSecurity(SecurityId securityId);
+
+	/// <summary>
+	/// Get security by identifier.
+	/// </summary>
+	/// <param name="securityId">Security ID.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Security.</returns>
+	ValueTask<Security> GetSecurityAsync(SecurityId securityId, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Send outgoing message.
 	/// </summary>
 	/// <param name="message">Message.</param>
+	[Obsolete("Use SendOutMessageAsync instead.")]
 	void SendOutMessage(Message message);
+
+	/// <summary>
+	/// Send outgoing message.
+	/// </summary>
+	/// <param name="message">Message.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask SendOutMessageAsync(Message message, CancellationToken cancellationToken);
 }

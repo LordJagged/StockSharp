@@ -1,22 +1,6 @@
 namespace StockSharp.Algo.Export;
 
-using System;
-using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
-using System.Linq;
-
-using Ecng.Common;
 using Ecng.Data;
-using Ecng.Collections;
-
-using StockSharp.Messages;
-using StockSharp.Localization;
-using DataType = StockSharp.Messages.DataType;
-
-using LinqToDB;
-using LinqToDB.Data;
-using LinqToDB.Mapping;
 
 /// <summary>
 /// The export into database.
@@ -24,13 +8,26 @@ using LinqToDB.Mapping;
 /// <remarks>
 /// Initializes a new instance of the <see cref="DatabaseExporter"/>.
 /// </remarks>
-/// <param name="priceStep">Minimum price step.</param>
-/// <param name="volumeStep">Minimum volume step.</param>
+/// <param name="dbProvider"><see cref="IDatabaseProvider"/></param>
 /// <param name="dataType">Data type info.</param>
 /// <param name="connection">The connection to DB.</param>
-public class DatabaseExporter(decimal? priceStep, decimal? volumeStep, DataType dataType, DatabaseConnectionPair connection) : BaseExporter(dataType)
+/// <param name="priceStep">Minimum price step.</param>
+/// <param name="volumeStep">Minimum volume step.</param>
+public class DatabaseExporter(IDatabaseProvider dbProvider, DataType dataType, DatabaseConnectionPair connection, decimal? priceStep = null, decimal? volumeStep = null) : BaseExporter(dataType)
 {
 	private readonly DatabaseConnectionPair _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+	private readonly IDatabaseProvider _dbProvider = dbProvider ?? throw new ArgumentNullException(nameof(dbProvider));
+
+	private static Type ToNullableDbType(Type t)
+	{
+		if (t == typeof(string))
+			return t;
+
+		if (t.IsEnum)
+			t = t.GetEnumBaseType();
+
+		return t.MakeNullable();
+	}
 
 	/// <summary>
 	/// Minimum price step.
@@ -42,11 +39,18 @@ public class DatabaseExporter(decimal? priceStep, decimal? volumeStep, DataType 
 	/// </summary>
 	public decimal? VolumeStep { get; } = volumeStep;
 
-	private int _batchSize = 50;
+	private int _batchSize = 10000;
 
 	/// <summary>
-	/// The size of transmitted data package. The default is 50 elements.
+	/// The size of transmitted data package. The default is 10000 elements.
 	/// </summary>
+	/// <remarks>
+	/// Every package is written inside its own transaction, so a small size multiplies
+	/// durable commits and network round trips without any upside: the target table
+	/// already splits a package into statements that fit the provider's parameter limit.
+	/// Hence the large default; lower it only to trade throughput for finer-grained
+	/// commits or for less memory (a package is buffered in full before being sent).
+	/// </remarks>
 	public int BatchSize
 	{
 		get => _batchSize;
@@ -64,107 +68,96 @@ public class DatabaseExporter(decimal? priceStep, decimal? volumeStep, DataType 
 	/// </summary>
 	public bool CheckUnique { get; set; }
 
-	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> ExportOrderLog(IEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateExecutionTable, cancellationToken);
+	/// <summary>
+	/// Drop existing table before export. The default is disabled.
+	/// </summary>
+	public bool DropExisting { get; set; }
+
+	/// <summary>
+	/// Optional prefix for table names (e.g. "SS_").
+	/// </summary>
+	public string TableNamePrefix { get; set; }
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> ExportTicks(IEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateExecutionTable, cancellationToken);
+	protected override Task<(int, DateTime?)> ExportOrderLogAsync(IAsyncEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(ExecutionMessage).Remove(nameof(Message)), GetExecutionColumns, ToExecutionDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> ExportTransactions(IEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateExecutionTable, cancellationToken);
+	protected override Task<(int, DateTime?)> ExportTicksAsync(IAsyncEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(ExecutionMessage).Remove(nameof(Message)), GetExecutionColumns, ToExecutionDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<QuoteChangeMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages.ToTimeQuotes(), CreateMarketDepthQuoteTable, cancellationToken);
+	protected override Task<(int, DateTime?)> ExportTransactionsAsync(IAsyncEnumerable<ExecutionMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(ExecutionMessage).Remove(nameof(Message)), GetExecutionColumns, ToExecutionDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<Level1ChangeMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateLevel1Table, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<QuoteChangeMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages.SelectMany(m => m.ToTimeQuotes()), nameof(TimeQuoteChange), GetMarketDepthQuoteColumns, ToMarketDepthQuoteDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<CandleMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateCandleTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<Level1ChangeMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(Level1ChangeMessage).Remove(nameof(Message)).Remove("Change"), GetLevel1Columns, ToLevel1Dict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<NewsMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateNewsTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<CandleMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(CandleMessage).Remove(nameof(Message)), GetCandleColumns, ToCandleDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<SecurityMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateSecurityTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<NewsMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(NewsMessage).Remove(nameof(Message)), GetNewsColumns, ToNewsDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<PositionChangeMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreatePositionChangeTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<SecurityMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(SecurityMessage).Remove(nameof(Message)), GetSecurityColumns, ToSecurityDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<IndicatorValue> values, CancellationToken cancellationToken)
-		=> Do(values, CreateIndicatorValueTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<PositionChangeMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(PositionChangeMessage).Remove(nameof(Message)).Remove("Change"), GetPositionChangeColumns, ToPositionChangeDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<BoardStateMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateBoardStateTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<IndicatorValue> values, CancellationToken cancellationToken)
+		=> DoAsync(values, nameof(IndicatorValue), GetIndicatorValueColumns, ToIndicatorValueDict, cancellationToken);
 
 	/// <inheritdoc />
-	protected override Task<(int, DateTime?)> Export(IEnumerable<BoardMessage> messages, CancellationToken cancellationToken)
-		=> Do(messages, CreateBoardTable, cancellationToken);
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<BoardStateMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(BoardStateMessage).Remove(nameof(Message)), GetBoardStateColumns, ToBoardStateDict, cancellationToken);
 
-	private async Task<(int, DateTime?)> Do<TValue>(IEnumerable<TValue> values, Action<string, FluentMappingBuilder> createTable, CancellationToken cancellationToken)
-		where TValue : class
+	/// <inheritdoc />
+	protected override Task<(int, DateTime?)> Export(IAsyncEnumerable<BoardMessage> messages, CancellationToken cancellationToken)
+		=> DoAsync(messages, nameof(BoardMessage).Remove(nameof(Message)), GetBoardColumns, ToBoardDict, cancellationToken);
+
+	private async Task<(int, DateTime?)> DoAsync<TValue>(
+		IAsyncEnumerable<TValue> values,
+		string tableName,
+		Func<IDictionary<string, Type>> getColumns,
+		Func<TValue, IDictionary<string, object>> toDict,
+		CancellationToken cancellationToken)
 	{
 		if (values is null)
 			throw new ArgumentNullException(nameof(values));
 
-		if (createTable is null)
-			throw new ArgumentNullException(nameof(createTable));
-
 		var count = 0;
 		var lastTime = default(DateTime?);
 
-		using var db = _connection.CreateConnection();
-		
-		//provider.CheckUnique = CheckUnique;
+		using var db = _dbProvider.CreateConnection(_connection);
+		var table = _dbProvider.GetTable(db, TableNamePrefix + tableName);
 
-		var sp = db.DataProvider.GetSchemaProvider();
-		var dbSchema = sp.GetSchema(db);
+		if (DropExisting)
+			await table.DropAsync(cancellationToken);
 
-		var tableName = typeof(TValue).Name.Remove(nameof(Message)).Remove("Change");
+		await table.CreateAsync(getColumns(), cancellationToken);
 
-		var schema = db.MappingSchema;
-
-		schema.SetConverter<object, DataParameter>(obj => new()
+		await foreach (var batch in values.Chunk(BatchSize).WithCancellation(cancellationToken))
 		{
-			Value = obj switch
-			{
-				TimeSpan tf => tf.Ticks,
-				Unit u => u.ToString(),
-				PnFArg pnf => pnf.ToString(),
-				_ => obj,
-			}
-		});
+			var rows = batch.Select(toDict).ToList();
 
-		var builder = new FluentMappingBuilder(schema);
-		createTable(tableName, builder);
-		builder.Build();
-
-		var exist = dbSchema.Tables.Any(t => t.TableName == tableName);
-
-		var table = exist
-			? db.GetTable<TValue>()
-			: db.CreateTable<TValue>();
-
-		foreach (var batch in values.Chunk(BatchSize).Select(b => b.ToArray()))
-		{
 			if (CheckUnique)
 			{
-				foreach (var item in batch)
-					await table.InsertAsync(() => item, cancellationToken);
+				foreach (var row in rows)
+					await table.InsertAsync(row, cancellationToken);
 			}
 			else
-				await table.BulkCopyAsync(batch, cancellationToken);
+				await table.BulkInsertAsync(rows, cancellationToken);
 
 			count += batch.Length;
 
@@ -175,303 +168,435 @@ public class DatabaseExporter(decimal? priceStep, decimal? volumeStep, DataType 
 		return (count, lastTime);
 	}
 
-	private int GetPriceScale() => (PriceStep ?? 1m).GetCachedDecimals();
-	private int GetVolumeScale() => (VolumeStep ?? 1m).GetCachedDecimals();
+	#region Column Definitions
 
-	private void CreateCandleTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetCandleColumns() => new Dictionary<string, Type>
 	{
-		var priceScale = GetPriceScale();
-		var volScale = GetVolumeScale();
+		["SecurityCode"] = typeof(string),
+		["BoardCode"] = typeof(string),
+		["Type"] = typeof(string),
+		["Arg"] = typeof(string),
+		["OpenTime"] = typeof(DateTime),
+		["OpenPrice"] = typeof(decimal),
+		["HighPrice"] = typeof(decimal),
+		["LowPrice"] = typeof(decimal),
+		["ClosePrice"] = typeof(decimal),
+		["TotalVolume"] = typeof(decimal?),
+		["OpenInterest"] = typeof(decimal?),
+		["TotalTicks"] = typeof(int?),
+		["UpTicks"] = typeof(int?),
+		["DownTicks"] = typeof(int?),
+		["SeqNum"] = typeof(long?),
+	};
 
-		builder
-			.Entity<CandleMessage>()
-			.HasTableName(tableName)
-			.IsColumnRequired()
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.BoardCode).HasLength(256)
-			.Property(m => m.Type).HasLength(32)
-			.Property(m => m.DataType.Arg).HasLength(100)
-			.Property(m => m.OpenTime)
-			.Property(m => m.CloseTime)
-			.Property(m => m.HighTime)
-			.Property(m => m.LowTime)
-			.Property(m => m.OpenPrice).HasScale(priceScale)
-			.Property(m => m.HighPrice).HasScale(priceScale)
-			.Property(m => m.LowPrice).HasScale(priceScale)
-			.Property(m => m.ClosePrice).HasScale(priceScale)
-			.Property(m => m.TotalVolume).HasScale(volScale)
-			.Property(m => m.OpenInterest).HasScale(volScale)
-			.Property(m => m.TotalTicks)
-			.Property(m => m.UpTicks)
-			.Property(m => m.DownTicks)
-			.Property(m => m.SeqNum)
-		;
-	}
-
-	private void CreateIndicatorValueTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetIndicatorValueColumns() => new Dictionary<string, Type>
 	{
-		builder
-			.Entity<IndicatorValue>()
-			.HasTableName(tableName)
-			.IsColumnRequired()
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.BoardCode).HasLength(256)
-			.Property(m => m.Time)
-			.Property(m => m.Value1)
-			.Property(m => m.Value2)
-			.Property(m => m.Value3)
-			.Property(m => m.Value4)
-		;
-	}
+		["SecurityCode"] = typeof(string),
+		["BoardCode"] = typeof(string),
+		["Time"] = typeof(DateTime),
+		["Value1"] = typeof(decimal?),
+		["Value2"] = typeof(decimal?),
+		["Value3"] = typeof(decimal?),
+		["Value4"] = typeof(decimal?),
+	};
 
-	private void CreatePositionChangeTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetPositionChangeColumns()
 	{
-		var entityBuilder = builder
-			.Entity<PositionChangeMessage>()
-			.HasTableName(tableName)
-			.IsColumnRequired()
-			;
-
-		entityBuilder
-			.Property(m => m.ServerTime).IsNotNull()
-			.Property(m => m.LocalTime).IsNotNull()
-			.Property(m => m.PortfolioName)
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256).IsNotNull()
-			.Property(m => m.SecurityId.BoardCode).HasLength(256).IsNotNull()
-		;
-
-		foreach (var item in Enumerator.GetValues<PositionChangeTypes>().ExcludeObsolete())
+		var columns = new Dictionary<string, Type>
 		{
-			entityBuilder.Property(x => Sql.Property<object>(x, item.To<string>()));
+			["ServerTime"] = typeof(DateTime),
+			["PortfolioName"] = typeof(string),
+			["SecurityCode"] = typeof(string),
+			["BoardCode"] = typeof(string),
+		};
+
+		foreach (var field in Enumerator.GetValues<PositionChangeTypes>().ExcludeObsolete())
+		{
+			var t = field.ToType();
+			if (t != null)
+				columns[field.To<string>()] = ToNullableDbType(t);
 		}
 
-		entityBuilder.DynamicPropertyAccessors(
-			(entity, fieldName, defaultValue) => entity.Changes.TryGetValue(fieldName.To<PositionChangeTypes>()),
-			(entity, fieldName, value) => SetValue(entity, fieldName, value));
+		return columns;
 	}
 
-	private void CreateSecurityTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetSecurityColumns() => new Dictionary<string, Type>
 	{
-		builder
-			.Entity<SecurityMessage>()
-			.IsColumnRequired()
-			.HasTableName(tableName)
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.BoardCode).HasLength(256)
-			.Property(m => m.Name).HasLength(256)
-			.Property(m => m.ShortName).HasLength(64)
-			.Property(m => m.PriceStep)
-			.Property(m => m.VolumeStep)
-			.Property(m => m.MinVolume).HasScale(1)
-			.Property(m => m.MaxVolume).HasScale(1)
-			.Property(m => m.Multiplier).HasScale(1)
-			.Property(m => m.Decimals)
-			.Property(m => m.SecurityType).HasLength(32)
-			.Property(m => m.OptionType).HasLength(32)
-			.Property(m => m.BinaryOptionType).HasLength(256)
-			.Property(m => m.Strike)
-			.Property(m => m.UnderlyingSecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.UnderlyingSecurityId.BoardCode).HasLength(256)
-			.Property(m => m.UnderlyingSecurityType).HasLength(32)
-			.Property(m => m.UnderlyingSecurityMinVolume).HasScale(1)
-			.Property(m => m.ExpiryDate)
-			.Property(m => m.Currency).HasLength(3)
-			.Property(m => m.SettlementDate)
-			.Property(m => m.IssueDate)
-			.Property(m => m.IssueSize)
-			.Property(m => m.CfiCode).HasLength(6)
-			.Property(m => m.Shortable)
-			.Property(m => m.BasketCode).HasLength(2)
-			.Property(m => m.BasketExpression)
-			.Property(m => m.FaceValue)
-			.Property(m => m.OptionStyle)
-			.Property(m => m.SettlementType)
-			.Property(m => m.SecurityId.Bloomberg).HasLength(16)
-			.Property(m => m.SecurityId.Cusip).HasLength(16)
-			.Property(m => m.SecurityId.IQFeed).HasLength(16)
-			.Property(m => m.SecurityId.InteractiveBrokers)
-			.Property(m => m.SecurityId.Isin).HasLength(16)
-			.Property(m => m.SecurityId.Plaza).HasLength(16)
-			.Property(m => m.SecurityId.Ric).HasLength(16)
-			.Property(m => m.SecurityId.Sedol).HasLength(16)
-			.Property(m => m.PrimaryId.SecurityCode).HasColumnName(nameof(SecurityMessage.PrimaryId) + nameof(SecurityId.SecurityCode)).HasLength(64)
-			.Property(m => m.PrimaryId.BoardCode).HasColumnName(nameof(SecurityMessage.PrimaryId) + nameof(SecurityId.BoardCode)).HasLength(32)
-		;
-	}
+		["SecurityCode"] = typeof(string),
+		["BoardCode"] = typeof(string),
+		["Name"] = typeof(string),
+		["ShortName"] = typeof(string),
+		["PriceStep"] = typeof(decimal?),
+		["VolumeStep"] = typeof(decimal?),
+		["MinVolume"] = typeof(decimal?),
+		["MaxVolume"] = typeof(decimal?),
+		["Multiplier"] = typeof(decimal?),
+		["Decimals"] = typeof(int?),
+		["SecurityType"] = typeof(string),
+		["OptionType"] = typeof(string),
+		["BinaryOptionType"] = typeof(string),
+		["Strike"] = typeof(decimal?),
+		["UnderlyingSecurityCode"] = typeof(string),
+		["UnderlyingBoardCode"] = typeof(string),
+		["UnderlyingSecurityType"] = typeof(string),
+		["UnderlyingSecurityMinVolume"] = typeof(decimal?),
+		["ExpiryDate"] = typeof(DateTime?),
+		["Currency"] = typeof(string),
+		["SettlementDate"] = typeof(DateTime?),
+		["IssueDate"] = typeof(DateTime?),
+		["IssueSize"] = typeof(decimal?),
+		["CfiCode"] = typeof(string),
+		["Shortable"] = typeof(bool?),
+		["BasketCode"] = typeof(string),
+		["BasketExpression"] = typeof(string),
+		["FaceValue"] = typeof(decimal?),
+		["OptionStyle"] = typeof(int?),
+		["SettlementType"] = typeof(int?),
+		["Bloomberg"] = typeof(string),
+		["Cusip"] = typeof(string),
+		["IQFeed"] = typeof(string),
+		["InteractiveBrokers"] = typeof(int?),
+		["Isin"] = typeof(string),
+		["Plaza"] = typeof(string),
+		["Ric"] = typeof(string),
+		["Sedol"] = typeof(string),
+		["PrimarySecurityCode"] = typeof(string),
+		["PrimaryBoardCode"] = typeof(string),
+	};
 
-	private void CreateNewsTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetNewsColumns() => new Dictionary<string, Type>
 	{
-		builder
-			.Entity<NewsMessage>()
-			.IsColumnRequired()
-			.HasTableName(tableName)
-			.Property(m => m.Id).HasLength(32)
-			.Property(m => m.ServerTime)
-			.Property(m => m.LocalTime)
-			.Property(m => m.SecurityId.Value.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.Value.BoardCode).HasLength(256)
-			.Property(m => m.Headline).HasLength(256)
-			.Property(m => m.Story)
-			.Property(m => m.Source).HasLength(256)
-			.Property(m => m.Url).HasLength(1024)
-			.Property(m => m.Priority)
-			.Property(m => m.Language).HasLength(8)
-			.Property(m => m.ExpiryDate)
-			.Property(m => m.SeqNum)
-		;
-	}
+		["Id"] = typeof(string),
+		["ServerTime"] = typeof(DateTime),
+		["BoardCode"] = typeof(string),
+		["Headline"] = typeof(string),
+		["Story"] = typeof(string),
+		["Source"] = typeof(string),
+		["Url"] = typeof(string),
+		["Priority"] = typeof(int?),
+		["Language"] = typeof(string),
+		["ExpiryDate"] = typeof(DateTime?),
+		["SeqNum"] = typeof(long?),
+	};
 
-	private void CreateLevel1Table(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetLevel1Columns()
 	{
-		var entityBuilder = builder
-			.Entity<Level1ChangeMessage>()
-			.IsColumnRequired()
-			.HasTableName(tableName)
-		;
-
-		entityBuilder
-			.Property(m => m.ServerTime).IsNotNull()
-			.Property(m => m.LocalTime).IsNotNull()
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256).IsNotNull()
-			.Property(m => m.SecurityId.BoardCode).HasLength(256).IsNotNull()
-		;
-
-		foreach (var item in Enumerator.GetValues<Level1Fields>().ExcludeObsolete())
+		var columns = new Dictionary<string, Type>
 		{
-			entityBuilder.Property(x => Sql.Property<object>(x, item.To<string>()));
+			["ServerTime"] = typeof(DateTime),
+			["SecurityCode"] = typeof(string),
+			["BoardCode"] = typeof(string),
+		};
+
+		foreach (var field in Enumerator.GetValues<Level1Fields>().ExcludeObsolete())
+		{
+			var t = field.ToType();
+			if (t != null)
+				columns[field.To<string>()] = ToNullableDbType(t);
 		}
 
-		entityBuilder.DynamicPropertyAccessors(
-			(entity, fieldName, defaultValue) => entity.Changes.TryGetValue(fieldName.To<Level1Fields>()),
-			(entity, fieldName, value) => SetValue(entity, fieldName, value));
+		return columns;
 	}
 
-	private void CreateMarketDepthQuoteTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetMarketDepthQuoteColumns() => new Dictionary<string, Type>
 	{
-		var priceScale = GetPriceScale();
-		var volScale = GetVolumeScale();
+		["SecurityCode"] = typeof(string),
+		["BoardCode"] = typeof(string),
+		["ServerTime"] = typeof(DateTime),
+		["Price"] = typeof(decimal),
+		["Volume"] = typeof(decimal),
+		["Side"] = typeof(int),
+		["OrdersCount"] = typeof(int?),
+		["Condition"] = typeof(int?),
+		["StartPosition"] = typeof(int?),
+		["EndPosition"] = typeof(int?),
+		["Action"] = typeof(int?),
+	};
 
-		builder
-			.Entity<TimeQuoteChange>()
-			.IsColumnRequired()
-			.HasTableName(tableName)
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.BoardCode).HasLength(256)
-			.Property(m => m.ServerTime)
-			.Property(m => m.LocalTime)
-			.Property(m => m.Quote.Price).HasScale(priceScale)
-			.Property(m => m.Quote.Volume).HasScale(volScale)
-			.Property(m => m.Side)
-			.Property(m => m.Quote.OrdersCount)
-			.Property(m => m.Quote.Condition)
-			.Property(m => m.Quote.StartPosition)
-			.Property(m => m.Quote.EndPosition)
-			.Property(m => m.Quote.Action)
-		;
-	}
-
-	private void CreateExecutionTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetExecutionColumns() => new Dictionary<string, Type>
 	{
-		var priceScale = GetPriceScale();
-		var volScale = GetVolumeScale();
+		["SecurityCode"] = typeof(string),
+		["BoardCode"] = typeof(string),
+		["ServerTime"] = typeof(DateTime),
+		["TransactionId"] = typeof(long?),
+		["OriginalTransactionId"] = typeof(long?),
+		["OrderId"] = typeof(string),
+		["OrderPrice"] = typeof(decimal?),
+		["OrderVolume"] = typeof(decimal?),
+		["VisibleVolume"] = typeof(decimal?),
+		["Balance"] = typeof(decimal?),
+		["Side"] = typeof(int?),
+		["OrderType"] = typeof(int?),
+		["OrderStatus"] = typeof(long?),
+		["OrderState"] = typeof(int?),
+		["TimeInForce"] = typeof(int?),
+		["PortfolioName"] = typeof(string),
+		["ClientCode"] = typeof(string),
+		["BrokerCode"] = typeof(string),
+		["DepoName"] = typeof(string),
+		["ExpiryDate"] = typeof(DateTime?),
+		["TradeId"] = typeof(string),
+		["TradePrice"] = typeof(decimal?),
+		["TradeVolume"] = typeof(decimal?),
+		["OpenInterest"] = typeof(decimal?),
+		["OriginSide"] = typeof(int?),
+		["TradeStatus"] = typeof(long?),
+		["IsUpTick"] = typeof(bool?),
+		["HasOrderInfo"] = typeof(bool?),
+		["IsSystem"] = typeof(bool?),
+		["IsCancellation"] = typeof(bool?),
+		["Currency"] = typeof(int?),
+		["Comment"] = typeof(string),
+		["SystemComment"] = typeof(string),
+		["Error"] = typeof(string),
+		["Commission"] = typeof(decimal?),
+		["CommissionCurrency"] = typeof(string),
+		["Slippage"] = typeof(decimal?),
+		["Latency"] = typeof(long?),
+		["Position"] = typeof(decimal?),
+		["PnL"] = typeof(decimal?),
+		["UserOrderId"] = typeof(string),
+		["StrategyId"] = typeof(string),
+		["MarginMode"] = typeof(int?),
+		["IsMarketMaker"] = typeof(bool?),
+		["IsManual"] = typeof(bool?),
+		["AveragePrice"] = typeof(decimal?),
+		["Yield"] = typeof(decimal?),
+		["MinVolume"] = typeof(decimal?),
+		["PositionEffect"] = typeof(int?),
+		["PostOnly"] = typeof(bool?),
+		["Initiator"] = typeof(bool?),
+		["Leverage"] = typeof(int?),
+		["SeqNum"] = typeof(long?),
+		["MarketPrice"] = typeof(decimal?),
+	};
 
-		builder
-			.Entity<ExecutionMessage>()
-			.IsColumnRequired()
-			.HasTableName(tableName)
-			.Property(m => m.SecurityId.SecurityCode).HasLength(256)
-			.Property(m => m.SecurityId.BoardCode).HasLength(256)
-			.Property(m => m.ServerTime)
-			.Property(m => m.LocalTime)
-
-			.Property(m => m.TransactionId)
-			.Property(m => m.OriginalTransactionId)
-
-			.Property(m => m.OrderId).HasLength(32)
-			.Property(m => m.OrderPrice).HasScale(priceScale)
-			.Property(m => m.OrderVolume).HasScale(volScale)
-			.Property(m => m.VisibleVolume).HasScale(volScale)
-			.Property(m => m.Balance).HasScale(volScale)
-			.Property(m => m.Side)
-			.Property(m => m.OrderType)
-			.Property(m => m.OrderStatus)
-			.Property(m => m.OrderState)
-			.Property(m => m.TimeInForce)
-			.Property(m => m.PortfolioName).HasLength(32)
-			.Property(m => m.ClientCode).HasLength(32)
-			.Property(m => m.BrokerCode).HasLength(32)
-			.Property(m => m.DepoName).HasLength(32)
-			.Property(m => m.ExpiryDate)
-
-			.Property(m => m.TradeId).HasLength(32)
-			.Property(m => m.TradePrice).HasScale(priceScale)
-			.Property(m => m.TradeVolume).HasScale(volScale)
-			.Property(m => m.OpenInterest).HasScale(volScale)
-			.Property(m => m.OriginSide)
-			.Property(m => m.TradeStatus)
-			.Property(m => m.IsUpTick)
-
-			.Property(m => m.HasOrderInfo)
-
-			.Property(m => m.IsSystem)
-			.Property(m => m.IsCancellation)
-			.Property(m => m.Currency)
-
-			.Property(m => m.Comment).HasLength(1024)
-			.Property(m => m.SystemComment).HasLength(1024)
-			.Property(m => m.Error).HasDataType(LinqToDB.DataType.NVarChar).HasLength(1024)
-
-			.Property(m => m.Commission)
-			.Property(m => m.CommissionCurrency).HasLength(32)
-
-			.Property(m => m.Slippage).HasScale(priceScale)
-			.Property(m => m.Latency)
-			.Property(m => m.Position).HasScale(volScale)
-			.Property(m => m.PnL).HasScale(priceScale)
-
-			.Property(m => m.UserOrderId).HasLength(32)
-			.Property(m => m.StrategyId).HasLength(32)
-
-			.Property(m => m.MarginMode)
-			.Property(m => m.IsMarketMaker)
-			.Property(m => m.IsManual)
-			.Property(m => m.AveragePrice)
-			.Property(m => m.Yield)
-			.Property(m => m.MinVolume)
-			.Property(m => m.PositionEffect)
-			.Property(m => m.PostOnly)
-			.Property(m => m.Initiator)
-			.Property(m => m.Leverage)
-
-			.Property(m => m.SeqNum)
-		;
-	}
-
-	private void CreateBoardStateTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, Type> GetBoardStateColumns() => new Dictionary<string, Type>
 	{
-		builder
-			.Entity<BoardStateMessage>()
-			.HasTableName(tableName)
-			.IsColumnRequired()
-			.Property(m => m.ServerTime)
-			.Property(m => m.BoardCode).HasLength(256)
-			.Property(m => m.State);
+		["ServerTime"] = typeof(DateTime),
+		["BoardCode"] = typeof(string),
+		["State"] = typeof(int),
+	};
+
+	private IDictionary<string, Type> GetBoardColumns() => new Dictionary<string, Type>
+	{
+		["Code"] = typeof(string),
+		["ExchangeCode"] = typeof(string),
+		["ExpiryTime"] = typeof(TimeSpan?),
+		["TimeZone"] = typeof(string),
+	};
+
+	#endregion
+
+	#region Value Converters
+
+	private IDictionary<string, object> ToCandleDict(CandleMessage m) => new Dictionary<string, object>
+	{
+		["SecurityCode"] = m.SecurityId.SecurityCode,
+		["BoardCode"] = m.SecurityId.BoardCode,
+		["Type"] = m.Type.To<string>(),
+		["Arg"] = m.DataType.Arg switch { TimeSpan tf => tf.Ticks, Unit u => u.ToString(), PnFArg pnf => pnf.ToString(), var x => x?.ToString() },
+		["OpenTime"] = m.OpenTime,
+		["OpenPrice"] = m.OpenPrice,
+		["HighPrice"] = m.HighPrice,
+		["LowPrice"] = m.LowPrice,
+		["ClosePrice"] = m.ClosePrice,
+		["TotalVolume"] = m.TotalVolume,
+		["OpenInterest"] = m.OpenInterest,
+		["TotalTicks"] = m.TotalTicks,
+		["UpTicks"] = m.UpTicks,
+		["DownTicks"] = m.DownTicks,
+		["SeqNum"] = m.SeqNum,
+	};
+
+	private IDictionary<string, object> ToIndicatorValueDict(IndicatorValue m) => new Dictionary<string, object>
+	{
+		["SecurityCode"] = m.SecurityId.SecurityCode,
+		["BoardCode"] = m.SecurityId.BoardCode,
+		["Time"] = m.Time,
+		["Value1"] = m.Value1,
+		["Value2"] = m.Value2,
+		["Value3"] = m.Value3,
+		["Value4"] = m.Value4,
+	};
+
+	private IDictionary<string, object> ToPositionChangeDict(PositionChangeMessage m)
+	{
+		var dict = new Dictionary<string, object>
+		{
+			["ServerTime"] = m.ServerTime,
+			["PortfolioName"] = m.PortfolioName,
+			["SecurityCode"] = m.SecurityId.SecurityCode,
+			["BoardCode"] = m.SecurityId.BoardCode,
+		};
+
+		foreach (var change in m.Changes)
+			dict[change.Key.To<string>()] = change.Value;
+
+		return dict;
 	}
 
-	private void CreateBoardTable(string tableName, FluentMappingBuilder builder)
+	private IDictionary<string, object> ToSecurityDict(SecurityMessage m) => new Dictionary<string, object>
 	{
-		builder
-			.Entity<BoardMessage>()
-			.HasTableName(tableName)
-			.IsColumnRequired()
-			.Property(m => m.Code).HasLength(256)
-			.Property(m => m.ExchangeCode).HasLength(256)
-			.Property(m => m.ExpiryTime)
-			.Property(m => m.TimeZone);
+		["SecurityCode"] = m.SecurityId.SecurityCode,
+		["BoardCode"] = m.SecurityId.BoardCode,
+		["Name"] = m.Name,
+		["ShortName"] = m.ShortName,
+		["PriceStep"] = m.PriceStep,
+		["VolumeStep"] = m.VolumeStep,
+		["MinVolume"] = m.MinVolume,
+		["MaxVolume"] = m.MaxVolume,
+		["Multiplier"] = m.Multiplier,
+		["Decimals"] = m.Decimals,
+		["SecurityType"] = m.SecurityType?.To<string>(),
+		["OptionType"] = m.OptionType?.To<string>(),
+		["BinaryOptionType"] = m.BinaryOptionType,
+		["Strike"] = m.Strike,
+		["UnderlyingSecurityCode"] = m.UnderlyingSecurityId.SecurityCode,
+		["UnderlyingBoardCode"] = m.UnderlyingSecurityId.BoardCode,
+		["UnderlyingSecurityType"] = m.UnderlyingSecurityType?.To<string>(),
+		["UnderlyingSecurityMinVolume"] = m.UnderlyingSecurityMinVolume,
+		["ExpiryDate"] = m.ExpiryDate,
+		["Currency"] = m.Currency?.To<string>(),
+		["SettlementDate"] = m.SettlementDate,
+		["IssueDate"] = m.IssueDate,
+		["IssueSize"] = m.IssueSize,
+		["CfiCode"] = m.CfiCode,
+		["Shortable"] = m.Shortable,
+		["BasketCode"] = m.BasketCode,
+		["BasketExpression"] = m.BasketExpression,
+		["FaceValue"] = m.FaceValue,
+		["OptionStyle"] = (int?)m.OptionStyle,
+		["SettlementType"] = (int?)m.SettlementType,
+		["Bloomberg"] = m.SecurityId.Bloomberg,
+		["Cusip"] = m.SecurityId.Cusip,
+		["IQFeed"] = m.SecurityId.IQFeed,
+		["InteractiveBrokers"] = m.SecurityId.InteractiveBrokers,
+		["Isin"] = m.SecurityId.Isin,
+		["Plaza"] = m.SecurityId.Plaza,
+		["Ric"] = m.SecurityId.Ric,
+		["Sedol"] = m.SecurityId.Sedol,
+		["PrimarySecurityCode"] = m.PrimaryId.SecurityCode,
+		["PrimaryBoardCode"] = m.PrimaryId.BoardCode,
+	};
+
+	private IDictionary<string, object> ToNewsDict(NewsMessage m) => new Dictionary<string, object>
+	{
+		["Id"] = m.Id,
+		["ServerTime"] = m.ServerTime,
+		["BoardCode"] = m.BoardCode,
+		["Headline"] = m.Headline,
+		["Story"] = m.Story,
+		["Source"] = m.Source,
+		["Url"] = m.Url,
+		["Priority"] = (int?)m.Priority,
+		["Language"] = m.Language,
+		["ExpiryDate"] = m.ExpiryDate,
+		["SeqNum"] = m.SeqNum,
+	};
+
+	private IDictionary<string, object> ToLevel1Dict(Level1ChangeMessage m)
+	{
+		var dict = new Dictionary<string, object>
+		{
+			["ServerTime"] = m.ServerTime,
+			["SecurityCode"] = m.SecurityId.SecurityCode,
+			["BoardCode"] = m.SecurityId.BoardCode,
+		};
+
+		foreach (var change in m.Changes)
+			dict[change.Key.To<string>()] = change.Value;
+
+		return dict;
 	}
 
-	private static void SetValue<T>(T _, string _1, object _2)
-		where T : Message
+	private IDictionary<string, object> ToMarketDepthQuoteDict(TimeQuoteChange m) => new Dictionary<string, object>
 	{
-	}
+		["SecurityCode"] = m.SecurityId.SecurityCode,
+		["BoardCode"] = m.SecurityId.BoardCode,
+		["ServerTime"] = m.ServerTime,
+		["Price"] = m.Quote.Price,
+		["Volume"] = m.Quote.Volume,
+		["Side"] = (int)m.Side,
+		["OrdersCount"] = m.Quote.OrdersCount,
+		["Condition"] = (int?)m.Quote.Condition,
+		["StartPosition"] = m.Quote.StartPosition,
+		["EndPosition"] = m.Quote.EndPosition,
+		["Action"] = (int?)m.Quote.Action,
+	};
+
+	private IDictionary<string, object> ToExecutionDict(ExecutionMessage m) => new Dictionary<string, object>
+	{
+		["SecurityCode"] = m.SecurityId.SecurityCode,
+		["BoardCode"] = m.SecurityId.BoardCode,
+		["ServerTime"] = m.ServerTime,
+		["TransactionId"] = m.TransactionId,
+		["OriginalTransactionId"] = m.OriginalTransactionId,
+		["OrderId"] = m.OrderId?.To<string>(),
+		["OrderPrice"] = m.OrderPrice,
+		["OrderVolume"] = m.OrderVolume,
+		["VisibleVolume"] = m.VisibleVolume,
+		["Balance"] = m.Balance,
+		["Side"] = (int?)m.Side,
+		["OrderType"] = (int?)m.OrderType,
+		["OrderStatus"] = m.OrderStatus,
+		["OrderState"] = (int?)m.OrderState,
+		["TimeInForce"] = (int?)m.TimeInForce,
+		["PortfolioName"] = m.PortfolioName,
+		["ClientCode"] = m.ClientCode,
+		["BrokerCode"] = m.BrokerCode,
+		["DepoName"] = m.DepoName,
+		["ExpiryDate"] = m.ExpiryDate,
+		["TradeId"] = m.TradeId?.To<string>(),
+		["TradePrice"] = m.TradePrice,
+		["TradeVolume"] = m.TradeVolume,
+		["OpenInterest"] = m.OpenInterest,
+		["OriginSide"] = (int?)m.OriginSide,
+		["TradeStatus"] = m.TradeStatus,
+		["IsUpTick"] = m.IsUpTick,
+		["HasOrderInfo"] = m.HasOrderInfo,
+		["IsSystem"] = m.IsSystem,
+		["IsCancellation"] = m.IsCancellation,
+		["Currency"] = (int?)m.Currency,
+		["Comment"] = m.Comment,
+		["SystemComment"] = m.SystemComment,
+		["Error"] = m.Error?.Message,
+		["Commission"] = m.Commission,
+		["CommissionCurrency"] = m.CommissionCurrency,
+		["Slippage"] = m.Slippage,
+		["Latency"] = m.Latency?.Ticks,
+		["Position"] = m.Position,
+		["PnL"] = m.PnL,
+		["UserOrderId"] = m.UserOrderId,
+		["StrategyId"] = m.StrategyId,
+		["MarginMode"] = (int?)m.MarginMode,
+		["IsMarketMaker"] = m.IsMarketMaker,
+		["IsManual"] = m.IsManual,
+		["AveragePrice"] = m.AveragePrice,
+		["Yield"] = m.Yield,
+		["MinVolume"] = m.MinVolume,
+		["PositionEffect"] = (int?)m.PositionEffect,
+		["PostOnly"] = m.PostOnly,
+		["Initiator"] = m.Initiator,
+		["Leverage"] = m.Leverage,
+		["SeqNum"] = m.SeqNum,
+		["MarketPrice"] = m.MarketPrice,
+	};
+
+	private IDictionary<string, object> ToBoardStateDict(BoardStateMessage m) => new Dictionary<string, object>
+	{
+		["ServerTime"] = m.ServerTime,
+		["BoardCode"] = m.BoardCode,
+		["State"] = (int)m.State,
+	};
+
+	private IDictionary<string, object> ToBoardDict(BoardMessage m) => new Dictionary<string, object>
+	{
+		["Code"] = m.Code,
+		["ExchangeCode"] = m.ExchangeCode,
+		["ExpiryTime"] = m.ExpiryTime.Ticks,
+		["TimeZone"] = m.TimeZone?.Id,
+	};
+
+	#endregion
 }

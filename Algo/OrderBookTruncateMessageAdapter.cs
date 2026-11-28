@@ -1,155 +1,68 @@
-﻿namespace StockSharp.Algo;
+namespace StockSharp.Algo;
 
 /// <summary>
 /// The messages adapter build order book from incremental updates <see cref="QuoteChangeStates.Increment"/>.
 /// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="OrderBookTruncateMessageAdapter"/>.
-/// </remarks>
-/// <param name="innerAdapter">Underlying adapter.</param>
-public class OrderBookTruncateMessageAdapter(IMessageAdapter innerAdapter) : MessageAdapterWrapper(innerAdapter)
+public class OrderBookTruncateMessageAdapter : MessageAdapterWrapper
 {
-	private readonly SynchronizedDictionary<long, int> _depths = [];
+	private readonly IOrderBookTruncateManager _manager;
 
-	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	/// <summary>
+	/// Initializes a new instance of the <see cref="OrderBookTruncateMessageAdapter"/>.
+	/// </summary>
+	/// <param name="innerAdapter">Underlying adapter.</param>
+	public OrderBookTruncateMessageAdapter(IMessageAdapter innerAdapter)
+		: base(innerAdapter)
 	{
-		switch (message.Type)
-		{
-			case MessageTypes.Reset:
-				_depths.Clear();
-				break;
-
-			case MessageTypes.MarketData:
-			{
-				var mdMsg = (MarketDataMessage)message;
-
-				if (mdMsg.IsSubscribe)
-				{
-					if (mdMsg.DataType2 == DataType.MarketDepth)
-					{
-						if (mdMsg.SecurityId == default)
-							break;
-
-						if (mdMsg.DoNotBuildOrderBookIncrement)
-							break;
-
-						if (mdMsg.MaxDepth != null)
-						{
-							var actualDepth = mdMsg.MaxDepth.Value;
-
-							var supportedDepth = InnerAdapter.NearestSupportedDepth(actualDepth);
-
-							if (supportedDepth != actualDepth)
-							{
-								mdMsg = mdMsg.TypedClone();
-								mdMsg.MaxDepth = supportedDepth;
-
-								_depths.Add(mdMsg.TransactionId, actualDepth);
-
-								LogInfo("MD truncate {0}/{1} ({2}->{3}).", mdMsg.SecurityId, mdMsg.TransactionId, actualDepth, supportedDepth);
-							}
-						}
-					}
-				}
-				else
-				{
-					RemoveSubscription(mdMsg.OriginalTransactionId);
-				}
-
-				break;
-			}
-		}
-
-		return base.OnSendInMessage(message);
+		_manager = new OrderBookTruncateManager(this, InnerAdapter.NearestSupportedDepth, new OrderBookTruncateManagerState());
 	}
 
-	private void RemoveSubscription(long id)
+	/// <summary>
+	/// Initializes a new instance of the <see cref="OrderBookTruncateMessageAdapter"/> with a custom manager.
+	/// </summary>
+	/// <param name="innerAdapter">Underlying adapter.</param>
+	/// <param name="manager">Order book truncate manager.</param>
+	public OrderBookTruncateMessageAdapter(IMessageAdapter innerAdapter, IOrderBookTruncateManager manager)
+		: base(innerAdapter)
 	{
-		if (_depths.Remove(id))
-			LogInfo("Unsubscribed {0}.", id);
+		_manager = manager ?? throw new ArgumentNullException(nameof(manager));
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		List<QuoteChangeMessage> clones = null;
+		var (toInner, toOut) = _manager.ProcessInMessage(message);
 
-		switch (message.Type)
+		if (toInner != null)
+			await base.OnSendInMessageAsync(toInner, cancellationToken);
+
+		if (toOut.Length > 0)
 		{
-			case MessageTypes.SubscriptionResponse:
-			{
-				var responseMsg = (SubscriptionResponseMessage)message;
-
-				if (!responseMsg.IsOk())
-					RemoveSubscription(responseMsg.OriginalTransactionId);
-
-				break;
-			}
-			case MessageTypes.SubscriptionFinished:
-			{
-				RemoveSubscription(((SubscriptionFinishedMessage)message).OriginalTransactionId);
-				break;
-			}
-			case MessageTypes.QuoteChange:
-			{
-				if (_depths.Count == 0)
-					break;
-
-				var quoteMsg = (QuoteChangeMessage)message;
-
-				if (quoteMsg.State != null)
-					break;
-
-				foreach (var group in quoteMsg.GetSubscriptionIds().GroupBy(_depths.TryGetValue2))
-				{
-					if (group.Key == null)
-						continue;
-
-					clones ??= [];
-
-					var maxDepth = group.Key.Value;
-
-					var clone = quoteMsg.TypedClone();
-
-					clone.SetSubscriptionIds([.. group]);
-
-					if (clone.Bids.Length > maxDepth)
-						clone.Bids = [.. clone.Bids.Take(maxDepth)];
-
-					if (clone.Asks.Length > maxDepth)
-						clone.Asks = [.. clone.Asks.Take(maxDepth)];
-
-					clones.Add(clone);
-				}
-
-				if (clones != null)
-				{
-					var ids = quoteMsg.GetSubscriptionIds().Except(clones.SelectMany(c => c.GetSubscriptionIds())).ToArray();
-
-					if (ids.Length > 0)
-						quoteMsg.SetSubscriptionIds(ids);
-					else
-						message = null;
-				}
-
-				break;
-			}
+			foreach (var outMessage in toOut)
+				await RaiseNewOutMessageAsync(outMessage, cancellationToken);
 		}
+	}
 
-		if (message != null)
-			base.OnInnerAdapterNewOutMessage(message);
+	/// <inheritdoc />
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
+	{
+		var (forward, extraOut) = _manager.ProcessOutMessage(message);
 
-		if (clones != null)
+		if (forward != null)
+			await base.OnInnerAdapterNewOutMessageAsync(forward, cancellationToken);
+
+		if (extraOut.Length > 0)
 		{
-			foreach (var clone in clones)
-				base.OnInnerAdapterNewOutMessage(clone);
+			foreach (var extra in extraOut)
+				await base.OnInnerAdapterNewOutMessageAsync(extra, cancellationToken);
 		}
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="OrderBookTruncateMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone() => new OrderBookTruncateMessageAdapter(InnerAdapter.TypedClone());
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
+		=> new OrderBookTruncateMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken));
 }

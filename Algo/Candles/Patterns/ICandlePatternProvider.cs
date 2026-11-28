@@ -1,7 +1,5 @@
 ﻿namespace StockSharp.Algo.Candles.Patterns;
 
-using StockSharp.Configuration;
-
 /// <summary>
 /// Provider <see cref="ICandlePattern"/>.
 /// </summary>
@@ -25,7 +23,8 @@ public interface ICandlePatternProvider
 	/// <summary>
 	/// Initialize the storage.
 	/// </summary>
-	void Init();
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	ValueTask InitAsync(CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Patterns.
@@ -48,12 +47,14 @@ public interface ICandlePatternProvider
 	bool Remove(ICandlePattern pattern);
 
 	/// <summary>
-	/// Save pattern to the storage.
+	/// Save pattern to the storage. The pattern is prepared first (<see cref="ICandlePattern.PrepareAsync"/>):
+	/// the indicators that use a pattern of the same name switch to the saved one at once.
 	/// </summary>
 	/// <param name="pattern">Pattern.</param>
-	void Save(ICandlePattern pattern);
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="ValueTask"/></returns>
+	ValueTask SaveAsync(ICandlePattern pattern, CancellationToken cancellationToken);
 }
-
 
 /// <summary>
 /// In memory <see cref="ICandlePattern"/> provider.
@@ -74,9 +75,11 @@ public class InMemoryCandlePatternProvider : ICandlePatternProvider
 	/// <inheritdoc/>
 	public event Action<ICandlePattern> PatternDeleted;
 
-	void ICandlePatternProvider.Init()
+	ValueTask ICandlePatternProvider.InitAsync(CancellationToken cancellationToken)
 	{
-		CandlePatternRegistry.All.ForEach(p => ((ICandlePatternProvider)this).Save(p));
+		// the built-in patterns are prepared by whoever uses them
+		CandlePatternRegistry.All.ForEach(Store);
+		return default;
 	}
 
 	IEnumerable<ICandlePattern> ICandlePatternProvider.Patterns => _cache.CachedValues;
@@ -93,11 +96,18 @@ public class InMemoryCandlePatternProvider : ICandlePatternProvider
 		return true;
 	}
 
-	void ICandlePatternProvider.Save(ICandlePattern pattern)
+	async ValueTask ICandlePatternProvider.SaveAsync(ICandlePattern pattern, CancellationToken cancellationToken)
 	{
 		if (pattern is null)
 			throw new ArgumentNullException(nameof(pattern));
 
+		await pattern.PrepareAsync(cancellationToken);
+
+		Store(pattern);
+	}
+
+	private void Store(ICandlePattern pattern)
+	{
 		ICandlePattern oldPattern = null;
 
 		_cache.SyncDo(_ =>
@@ -122,12 +132,16 @@ public class InMemoryCandlePatternProvider : ICandlePatternProvider
 /// <remarks>
 /// Initializes a new instance of the <see cref="CandlePatternFileStorage"/>.
 /// </remarks>
+/// <param name="fileSystem"><see cref="IFileSystem"/></param>
 /// <param name="fileName">File name.</param>
-public class CandlePatternFileStorage(string fileName) : ICandlePatternProvider
+/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+public class CandlePatternFileStorage(IFileSystem fileSystem, string fileName, ChannelExecutor executor) : ICandlePatternProvider
 {
 	private readonly ICandlePatternProvider _inMemory = new InMemoryCandlePatternProvider();
 	private readonly CachedSynchronizedDictionary<string, ICandlePattern> _cache = [];
 	private readonly string _fileName = fileName.ThrowIfEmpty(nameof(fileName));
+	private readonly IFileSystem _fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+	private readonly ChannelExecutor _executor = executor ?? throw new ArgumentNullException(nameof(executor));
 
 	/// <inheritdoc/>
 	public event Action<ICandlePattern> PatternCreated;
@@ -138,37 +152,33 @@ public class CandlePatternFileStorage(string fileName) : ICandlePatternProvider
 	/// <inheritdoc/>
 	public event Action<ICandlePattern> PatternDeleted;
 
-	private DelayAction _delayAction = new(ex => ex.LogError());
-
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	public DelayAction DelayAction
+	async ValueTask ICandlePatternProvider.InitAsync(CancellationToken cancellationToken)
 	{
-		get => _delayAction;
-		set => _delayAction = value ?? throw new ArgumentNullException(nameof(value));
-	}
-
-	void ICandlePatternProvider.Init()
-	{
-		_inMemory.Init();
+		await _inMemory.InitAsync(cancellationToken);
 
 		var errors = new List<Exception>();
 
-		if (File.Exists(_fileName))
+		if (_fileSystem.FileExists(_fileName))
 		{
-			Do.Invariant(() => _fileName.Deserialize<SettingsStorage[]>()?.Select(s =>
+			await Do.InvariantAsync(async () =>
 			{
-				try
+				foreach (var s in await _fileName.DeserializeAsync<SettingsStorage[]>(_fileSystem, cancellationToken) ?? [])
 				{
-					return s.LoadEntire<ICandlePattern>();
+					ICandlePattern pattern;
+
+					try
+					{
+						pattern = await s.LoadEntireAsync<ICandlePattern>(cancellationToken);
+					}
+					catch (Exception ex)
+					{
+						errors.Add(ex);
+						continue;
+					}
+
+					Store(pattern);
 				}
-				catch (Exception ex)
-				{
-					errors.Add(ex);
-					return null;
-				}
-			}).WhereNotNull().ForEach(Save));
+			});
 		}
 
 		if (errors.Count > 0)
@@ -193,11 +203,18 @@ public class CandlePatternFileStorage(string fileName) : ICandlePatternProvider
 	}
 
 	/// <inheritdoc />
-	public void Save(ICandlePattern pattern)
+	public async ValueTask SaveAsync(ICandlePattern pattern, CancellationToken cancellationToken)
 	{
 		if (pattern is null)
 			throw new ArgumentNullException(nameof(pattern));
 
+		await pattern.PrepareAsync(cancellationToken);
+
+		Store(pattern);
+	}
+
+	private void Store(ICandlePattern pattern)
+	{
 		ICandlePattern oldPattern = null;
 
 		_cache.SyncDo(_ =>
@@ -216,11 +233,15 @@ public class CandlePatternFileStorage(string fileName) : ICandlePatternProvider
 
 	private void Save()
 	{
-		DelayAction.DefaultGroup.Add(() =>
-			_cache
-				.CachedValues
-				.Select(i => i.SaveEntire(false))
-				.Serialize(_fileName));
+		_executor.Add(async cancellationToken =>
+		{
+			var patterns = new List<SettingsStorage>();
+
+			foreach (var pattern in _cache.CachedValues)
+				patterns.Add(await pattern.SaveEntireAsync(false, cancellationToken));
+
+			await patterns.ToArray().SerializeAsync(_fileSystem, _fileName, true, cancellationToken);
+		});
 	}
 
 	bool ICandlePatternProvider.TryFind(string name, out ICandlePattern pattern)

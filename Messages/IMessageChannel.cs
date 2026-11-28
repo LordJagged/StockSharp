@@ -3,7 +3,7 @@ namespace StockSharp.Messages;
 /// <summary>
 /// Message channel base interface.
 /// </summary>
-public interface IMessageChannel : IDisposable, ICloneable<IMessageChannel>
+public interface IMessageChannel : IMessageTransport, IDisposable, ICloneable<IMessageChannel>
 {
 	/// <summary>
 	/// State.
@@ -39,18 +39,6 @@ public interface IMessageChannel : IDisposable, ICloneable<IMessageChannel>
 	/// Clear.
 	/// </summary>
 	void Clear();
-
-	/// <summary>
-	/// Send message.
-	/// </summary>
-	/// <param name="message">Message.</param>
-	/// <returns><see langword="true"/> if the specified message was processed successfully, otherwise, <see langword="false"/>.</returns>
-	bool SendInMessage(Message message);
-
-	/// <summary>
-	/// New message event.
-	/// </summary>
-	event Action<Message> NewOutMessage;
 }
 
 /// <summary>
@@ -98,18 +86,17 @@ public class PassThroughMessageChannel : Cloneable<IMessageChannel>, IMessageCha
 	{
 	}
 
-	bool IMessageChannel.SendInMessage(Message message)
+	ValueTask IMessageTransport.SendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
-		_newMessage?.Invoke(message);
-		return true;
+		return _newOutMessageAsync.InvokeAsync(message, cancellationToken);
 	}
 
-	private Action<Message> _newMessage;
+	private Func<Message, CancellationToken, ValueTask> _newOutMessageAsync;
 
-	event Action<Message> IMessageChannel.NewOutMessage
+	event Func<Message, CancellationToken, ValueTask> IMessageTransport.NewOutMessageAsync
 	{
-		add => _newMessage += value;
-		remove => _newMessage -= value;
+		add => _newOutMessageAsync += value;
+		remove => _newOutMessageAsync -= value;
 	}
 
 	/// <summary>

@@ -1,71 +1,84 @@
 ﻿namespace StockSharp.Configuration;
 
+using System.Threading;
+
+using Ecng.Common;
+
+using Nito.AsyncEx;
+
 /// <summary>
 /// Default implementation of <see cref="ICredentialsProvider"/>.
 /// </summary>
-public class DefaultCredentialsProvider : ICredentialsProvider
+/// <remarks>
+/// Initializes a new instance of the <see cref="DefaultCredentialsProvider"/>.
+/// </remarks>
+/// <param name="fileSystem">File system. If null, uses <see cref="Paths.FileSystem"/>.</param>
+/// <param name="credentialsFile">Credentials file path. If null, uses <see cref="Paths.CredentialsFile"/>.</param>
+/// <param name="companyPath">Company directory path. If null, uses <see cref="Paths.CompanyPath"/>.</param>
+public class DefaultCredentialsProvider(
+	IFileSystem fileSystem = null,
+	string credentialsFile = null,
+	string companyPath = null) : ICredentialsProvider
 {
+	private readonly AsyncLock _lock = new();
+	private readonly IFileSystem _fileSystem = fileSystem ?? Paths.FileSystem;
+	private readonly string _credentialsFile = credentialsFile ?? Paths.CredentialsFile;
+	private readonly string _companyPath = companyPath ?? Paths.CompanyPath;
+
 	private ServerCredentials _credentials;
 
-	bool ICredentialsProvider.TryLoad(out ServerCredentials credentials)
+	async ValueTask<ServerCredentials> ICredentialsProvider.TryLoadAsync(CancellationToken cancellationToken)
 	{
-		lock (this)
+		using (await _lock.LockAsync(cancellationToken))
 		{
-			if(_credentials != null)
-			{
-				credentials = _credentials.Clone();
-				return credentials.CanAutoLogin();
-			}
-
-			var file = Paths.CredentialsFile;
-			credentials = null;
+			if (_credentials != null)
+				return await _credentials.CopyAsync(cancellationToken);
 
 			try
 			{
-				if (file.IsConfigExists())
-				{
-					credentials = new ServerCredentials();
-					credentials.LoadIfNotNull(file.Deserialize<SettingsStorage>());
+				if (!_credentialsFile.IsConfigExists(_fileSystem))
+					return null;
 
-					_credentials = credentials.Clone();
-				}
+				var credentials = new ServerCredentials();
+				await credentials.LoadIfNotNullAsync(await _credentialsFile.DeserializeAsync<SettingsStorage>(_fileSystem, cancellationToken), cancellationToken);
+
+				_credentials = await credentials.CopyAsync(cancellationToken);
+
+				return credentials;
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
 			{
 				ex.LogError();
+				return null;
 			}
-
-			return credentials?.CanAutoLogin() == true;
 		}
 	}
 
-	void ICredentialsProvider.Save(ServerCredentials credentials, bool keepSecret)
+	async ValueTask ICredentialsProvider.SaveAsync(ServerCredentials credentials, bool keepSecret, CancellationToken cancellationToken)
 	{
 		if (credentials is null)
 			throw new ArgumentNullException(nameof(credentials));
 
-		lock (this)
+		using (await _lock.LockAsync(cancellationToken))
 		{
-			_credentials = credentials.Clone();
+			_credentials = await credentials.CopyAsync(cancellationToken);
 
-			Directory.CreateDirectory(Paths.CompanyPath);
+			_fileSystem.CreateDirectory(_companyPath);
 
-			var clone = credentials.Clone();
+			var clone = await credentials.CopyAsync(cancellationToken);
 			if (!keepSecret)
 				clone.Password = clone.Token = null;
 
-			clone.Save().Serialize(Paths.CredentialsFile);
+			await (await clone.SaveAsync(cancellationToken)).SerializeAsync(_fileSystem, _credentialsFile, true, cancellationToken);
 		}
 	}
 
-	void ICredentialsProvider.Delete()
+	async ValueTask ICredentialsProvider.DeleteAsync(CancellationToken cancellationToken)
 	{
-		var fileName = Paths.CredentialsFile;
-
-		lock (this)
+		using (await _lock.LockAsync(cancellationToken))
 		{
-			if (File.Exists(fileName))
-				File.Delete(fileName);
+			if (_fileSystem.FileExists(_credentialsFile))
+				_fileSystem.DeleteFile(_credentialsFile);
 
 			_credentials = null;
 		}

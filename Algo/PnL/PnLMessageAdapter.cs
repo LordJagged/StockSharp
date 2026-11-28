@@ -13,14 +13,14 @@ public class PnLMessageAdapter(IMessageAdapter innerAdapter, IPnLManager pnlMana
 	private readonly IPnLManager _pnlManager = pnlManager ?? throw new ArgumentNullException(nameof(pnlManager));
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		_pnlManager.ProcessMessage(message);
-		return base.OnSendInMessage(message);
+		return base.OnSendInMessageAsync(message, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		if (message.Type != MessageTypes.Reset)
 		{
@@ -32,7 +32,7 @@ public class PnLMessageAdapter(IMessageAdapter innerAdapter, IPnLManager pnlMana
 
 			foreach (var manager in list)
 			{
-				base.OnInnerAdapterNewOutMessage(new PositionChangeMessage
+				await base.OnInnerAdapterNewOutMessageAsync(new PositionChangeMessage
 				{
 					SecurityId = SecurityId.Money,
 					ServerTime = message.LocalTime,
@@ -40,19 +40,20 @@ public class PnLMessageAdapter(IMessageAdapter innerAdapter, IPnLManager pnlMana
 					BuildFrom = DataType.Transactions,
 				}
 				.Add(PositionChangeTypes.RealizedPnL, manager.RealizedPnL)
-				.TryAdd(PositionChangeTypes.UnrealizedPnL, manager.UnrealizedPnL));
+				.TryAdd(PositionChangeTypes.UnrealizedPnL, manager.UnrealizedPnL), cancellationToken);
 			}
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
 	/// <summary>
 	/// Create a copy of <see cref="PnLMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new PnLMessageAdapter(InnerAdapter.TypedClone(), _pnlManager.Clone());
+		return new PnLMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), await _pnlManager.CloneAsync(cancellationToken));
 	}
 }

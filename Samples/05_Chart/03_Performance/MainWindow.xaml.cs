@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Threading;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Ecng.Collections;
 using Ecng.Common;
@@ -19,6 +21,7 @@ using StockSharp.Algo.Storages;
 using StockSharp.BusinessEntities;
 using StockSharp.Localization;
 using StockSharp.Messages;
+using StockSharp.Xaml;
 using StockSharp.Xaml.Charting;
 using StockSharp.Configuration;
 using StockSharp.Charting;
@@ -41,7 +44,7 @@ public partial class MainWindow
 	}
 
 	private static readonly string _historyPath = Paths.HistoryDataPath;
-	private static readonly SecurityId _securityId = "SBER@TQBR".ToSecurityId();
+	private static readonly SecurityId _securityId = Paths.HistoryDefaultSecurity.ToSecurityId();
 	private const int _timeframe = 1; //minutes
 	private const decimal _priceStep = 0.01m;
 	private const int _candlesPacketSize = 10;
@@ -51,15 +54,13 @@ public partial class MainWindow
 	private IChartArea _area;
 	private IChartCandleElement _candleElement;
 	private IChartIndicatorElement _indicatorElement;
-	private readonly CachedSynchronizedList<LightCandle> _candles = new();
+	private readonly CachedSynchronizedList<TimeFrameCandleMessage> _candles = [];
 	private readonly TimeSpan _tfSpan = TimeSpan.FromTicks(_timeframe);
 	private readonly DispatcherTimer _chartUpdateTimer = new();
 	private decimal _lastPrice;
 	private DateTime _lastTime;
 	private bool _dataIsLoaded;
 	private TimeFrameCandleMessage _lastCandle;
-
-	private readonly IExchangeInfoProvider _exchangeInfoProvider = new InMemoryExchangeInfoProvider();
 
 	private MyMovingAverage _indicator;
 	//private readonly MyMovingAverage _fpsAverage;
@@ -74,6 +75,9 @@ public partial class MainWindow
 	};
 
 	private readonly LoadingContext _loadingContext;
+
+	private readonly Lock _loadLock = new();
+	private CancellationTokenSource _loadCts;
 
 	public MainWindow()
 	{
@@ -99,9 +103,20 @@ public partial class MainWindow
 
 	private void OnLoaded(object sender, RoutedEventArgs routedEventArgs)
 	{
+		ThemeExtensions.ApplyDefaultTheme();
 		Chart.FillIndicators();
+
+		// Cancel any previous load and start a fresh one.
+		using (_loadLock.EnterScope())
+		{
+			_loadCts?.Cancel();
+			_loadCts?.Dispose();
+			_loadCts = new();
+		}
+
 		InitCharts();
-		LoadData();
+
+		_ = LoadDataAsync(_loadCts.Token);
 	}
 
 	private void InitCharts()
@@ -143,32 +158,34 @@ public partial class MainWindow
 		}
 	}
 
-	private void LoadData()
+	// Reworked load method: cancellable, idempotent, safe for multiple OnLoaded calls.
+	private Task LoadDataAsync(CancellationToken token)
 	{
-		_lastPrice = 0m;
-
-		_candles.Clear();
-
-		Chart.Reset(new IChartElement[] { _candleElement });
+		// Reset state synchronously on UI thread
+		this.GuiAsync(() =>
+		{
+			_lastPrice = 0m;
+			_candles.Clear();
+			Chart.Reset([_candleElement]);
+			_dataIsLoaded = false;
+			BusyIndicator.IsSplashScreenShown = true;
+		});
 
 		var storage = new StorageRegistry();
-
 		var maxDays = 50;
-
-		BusyIndicator.IsSplashScreenShown = true;
-
 		var path = _historyPath;
 
-		//_curCandleNum = 0;
-
-		ThreadingHelper.Thread(() =>
+		return Task.Run(async () =>
 		{
 			try
 			{
 				var date = DateTime.MinValue;
 
-				foreach (var tick in storage.GetTickMessageStorage(_securityId, new LocalMarketDataDrive(path)).Load())
+				await foreach (var tick in storage.GetTickMessageStorage(_securityId, new LocalMarketDataDrive(Paths.FileSystem, path)).LoadAsync(null, null).WithEnforcedCancellation(token))
 				{
+					if (token.IsCancellationRequested)
+						break;
+
 					if (date != tick.ServerTime.Date)
 					{
 						date = tick.ServerTime.Date;
@@ -183,13 +200,19 @@ public partial class MainWindow
 					AppendTick(tick);
 				}
 
+				if (token.IsCancellationRequested)
+					return;
+
 				this.GuiAsync(() => BusyIndicator.IsSplashScreenShown = false);
 
 				for (var i = 0; i < _candles.Count; i += _candlesPacketSize)
 				{
+					if (token.IsCancellationRequested)
+						break;
+
 					var data = new ChartDrawData();
 
-					var candles = _candles.GetRange(i, Math.Min(_candlesPacketSize, _candles.Count - i)).Select(c => c.ToCandle(_tfSpan, _securityId));
+					var candles = _candles.GetRange(i, _candlesPacketSize.Min(_candles.Count - i));
 
 					foreach (var candle in candles)
 					{
@@ -206,6 +229,10 @@ public partial class MainWindow
 					Chart.Draw(data);
 				}
 			}
+			catch (OperationCanceledException)
+			{
+				// expected
+			}
 			catch (Exception e)
 			{
 				this.GuiAsync(() => Error(e.Message));
@@ -214,20 +241,17 @@ public partial class MainWindow
 			{
 				this.GuiAsync(() =>
 				{
-					_dataIsLoaded = true;
-
+					_dataIsLoaded = !token.IsCancellationRequested;
 					BusyIndicator.IsSplashScreenShown = false;
-
 					Chart.IsAutoRange = false;
-					//_area.YAxises.FirstOrDefault().Do(a => a.AutoRange = false);
 				});
 			}
-		}).Launch();
+		}, token);
 	}
 
 	public static decimal Round(decimal value, decimal nearest)
 	{
-		return Math.Round(value / nearest) * nearest;
+		return (value / nearest).Round() * nearest;
 	}
 
 	private void ChartUpdateTimerOnTick(object sender, EventArgs eventArgs)
@@ -246,7 +270,7 @@ public partial class MainWindow
 		});
 
 		TimeFrameCandleMessage candle;
-		var lastLightCandle = _candles[_candles.Count - 1];
+		var lastCandle = _candles[^1];
 
 		if (_candles.Count != numCandles && _lastCandle != null)
 		{
@@ -256,12 +280,17 @@ public partial class MainWindow
 
 		if (_candles.Count != numCandles || _lastCandle == null)
 		{
-			_lastCandle = candle = lastLightCandle.ToCandle(_tfSpan, _securityId);
+			_lastCandle = candle = lastCandle;
 		}
 		else
 		{
 			candle = _lastCandle;
-			lastLightCandle.UpdateCandle(candle);
+
+			candle.OpenPrice = lastCandle.OpenPrice;
+			candle.HighPrice = lastCandle.HighPrice;
+			candle.LowPrice = lastCandle.LowPrice;
+			candle.ClosePrice = lastCandle.ClosePrice;
+			candle.TotalVolume = lastCandle.TotalVolume;
 		}
 
 		DrawCandle(candle);
@@ -287,33 +316,35 @@ public partial class MainWindow
 		var price = tick.TradePrice.Value;
 		var volume = (int)tick.TradeVolume.Value;
 
-		if (candle == null || time >= candle.TimeTo)
+		if (candle == null || time >= candle.CloseTime)
 		{
 			var bounds = _tfSpan.GetCandleBounds(time, _security.Board);
-			candle = new LightCandle
+			candle = new TimeFrameCandleMessage
 			{
-				TimeFrom = bounds.Min,
-				TimeTo = bounds.Max,
-				Open = price + 2 * _priceStep,
-				Close = price,
-				High = price + 4 * _priceStep,
-				Low = price - 2 * _priceStep,
+				OpenTime = bounds.Min,
+				CloseTime = bounds.Max,
+				OpenPrice = price + 2 * _priceStep,
+				ClosePrice = price,
+				HighPrice = price + 4 * _priceStep,
+				LowPrice = price - 2 * _priceStep,
+				SecurityId = _securityId,
+				TypedArg = _tfSpan,
 			};
 
 			_candles.Add(candle);
 		}
 
-		if (time < candle.TimeFrom)
+		if (time < candle.OpenTime)
 			throw new InvalidOperationException("invalid time");
 
-		if (price > candle.High)
-			candle.High = price;
+		if (price > candle.HighPrice)
+			candle.HighPrice = price;
 
-		if (price < candle.Low)
-			candle.Low = price;
+		if (price < candle.LowPrice)
+			candle.LowPrice = price;
 
-		candle.Close = price;
-		candle.Volume += volume;
+		candle.ClosePrice = price;
+		candle.TotalVolume += volume;
 
 		_lastPrice = price;
 		_lastTime = time;
@@ -329,52 +360,11 @@ public partial class MainWindow
 	}
 }
 
-class LightCandle
+class MyMovingAverage(int period) : IIndicator
 {
-	public DateTime TimeFrom { get; set; }
-	public DateTime TimeTo { get; set; }
-	public decimal Open { get; set; }
-	public decimal High { get; set; }
-	public decimal Low { get; set; }
-	public decimal Close { get; set; }
-	public decimal Volume { get; set; }
-
-	public TimeFrameCandleMessage ToCandle(TimeSpan ts, SecurityId securityId)
-	{
-		return new()
-		{
-			SecurityId = securityId,
-			TypedArg = ts,
-			OpenTime = TimeFrom,
-			CloseTime = TimeTo,
-			OpenPrice = Open,
-			HighPrice = High,
-			LowPrice = Low,
-			ClosePrice = Close,
-			TotalVolume = Volume,
-		};
-	}
-
-	public void UpdateCandle(TimeFrameCandleMessage candle)
-	{
-		candle.OpenPrice = Open;
-		candle.HighPrice = High;
-		candle.LowPrice = Low;
-		candle.ClosePrice = Close;
-		candle.TotalVolume = Volume;
-	}
-}
-
-class MyMovingAverage : IIndicator
-{
-	private readonly int _period;
-	private readonly Queue<decimal> _values = new();
+	private readonly int _period = period;
+	private readonly Queue<decimal> _values = [];
 	private decimal _sum;
-
-	public MyMovingAverage(int period)
-	{
-		_period = period;
-	}
 
 	public decimal Current { get; private set; }
 
@@ -395,16 +385,13 @@ class MyMovingAverage : IIndicator
 		};
 	}
 
-	void IPersistable.Load(SettingsStorage storage)
-	{
-	}
+	Task IAsyncPersistable.LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
+		=> Task.CompletedTask;
 
-	void IPersistable.Save(SettingsStorage storage)
-	{
-	}
+	Task IAsyncPersistable.SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
+		=> Task.CompletedTask;
 
-	public IIndicator Clone() => null;
-	object ICloneable.Clone() => Clone();
+	public ValueTask<IIndicator> CloneAsync(CancellationToken cancellationToken) => default;
 
 	IIndicatorValue IIndicator.Process(IIndicatorValue input)
 	{

@@ -8,8 +8,7 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 	private readonly ISecurityStorage _securityStorage;
 	private readonly IPositionStorage _positionStorage;
 	private readonly IExchangeInfoProvider _exchangeInfoProvider;
-
-	private readonly StorageProcessor _storageProcessor;
+	private readonly IStorageProcessor _storageProcessor;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="StorageMetaInfoMessageAdapter"/>.
@@ -20,7 +19,7 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 	/// <param name="exchangeInfoProvider">Exchanges and trading boards provider.</param>
 	/// <param name="storageProcessor">Storage processor.</param>
 	public StorageMetaInfoMessageAdapter(IMessageAdapter innerAdapter, ISecurityStorage securityStorage,
-		IPositionStorage positionStorage, IExchangeInfoProvider exchangeInfoProvider, StorageProcessor storageProcessor)
+		IPositionStorage positionStorage, IExchangeInfoProvider exchangeInfoProvider, IStorageProcessor storageProcessor)
 		: base(innerAdapter)
 	{
 		_securityStorage = securityStorage ?? throw new ArgumentNullException(nameof(securityStorage));
@@ -35,54 +34,65 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 	public bool OverrideSecurityData { get; set; }
 
 	/// <inheritdoc />
-	protected override bool OnSendInMessage(Message message)
+	protected override ValueTask OnSendInMessageAsync(Message message, CancellationToken cancellationToken)
 	{
 		switch (message.Type)
 		{
 			//case MessageTypes.Reset:
 			//	_storageProcessor.Reset();
-			//	return base.OnSendInMessage(message);
+			//	return base.OnSendInMessageAsync(message, cancellationToken);
 
 			case MessageTypes.SecurityLookup:
-				return ProcessSecurityLookup((SecurityLookupMessage)message);
+				return ProcessSecurityLookup((SecurityLookupMessage)message, cancellationToken);
 
 			case MessageTypes.BoardLookup:
-				return ProcessBoardLookup((BoardLookupMessage)message);
+				return ProcessBoardLookup((BoardLookupMessage)message, cancellationToken);
 
 			case MessageTypes.PortfolioLookup:
-				return ProcessPortfolioLookup((PortfolioLookupMessage)message);
+				return ProcessPortfolioLookup((PortfolioLookupMessage)message, cancellationToken);
 
 			case MessageTypes.MarketData:
-				return ProcessMarketData((MarketDataMessage)message);
+				return ProcessMarketData((MarketDataMessage)message, cancellationToken);
 
 			default:
-				return base.OnSendInMessage(message);
+				return base.OnSendInMessageAsync(message, cancellationToken);
 		}
 	}
 
-	private bool ProcessMarketData(MarketDataMessage message)
+	private async ValueTask ProcessMarketData(MarketDataMessage message, CancellationToken cancellationToken)
 	{
-		message = _storageProcessor.ProcessMarketData(message, RaiseNewOutMessage);
+		MarketDataMessage forwardMessage = null;
 
-		return message == null || base.OnSendInMessage(message);
+		await foreach (var outMsg in _storageProcessor.ProcessMarketData(message, cancellationToken).WithEnforcedCancellation(cancellationToken))
+		{
+			if (outMsg is MarketDataMessage md)
+				forwardMessage = md;
+			else
+				await RaiseNewOutMessageAsync(outMsg, cancellationToken);
+		}
+
+		if (forwardMessage != null)
+			await base.OnSendInMessageAsync(forwardMessage, cancellationToken);
 	}
 
 	/// <inheritdoc />
-	protected override void OnInnerAdapterNewOutMessage(Message message)
+	protected override async ValueTask OnInnerAdapterNewOutMessageAsync(Message message, CancellationToken cancellationToken)
 	{
+		_storageProcessor.ProcessSubscriptionResult(message);
+
 		switch (message.Type)
 		{
 			case MessageTypes.Security:
 			{
 				var secMsg = (SecurityMessage)message;
-				var security = _securityStorage.LookupById(secMsg.SecurityId);
+				var security = await _securityStorage.LookupByIdAsync(secMsg.SecurityId, cancellationToken);
 
 				if (security == null)
 					security = secMsg.ToSecurity(_exchangeInfoProvider);
 				else
 					security.ApplyChanges(secMsg, _exchangeInfoProvider, OverrideSecurityData);
 
-				_securityStorage.Save(security, OverrideSecurityData);
+				await _securityStorage.SaveAsync(security, OverrideSecurityData, cancellationToken);
 				break;
 			}
 			case MessageTypes.Board:
@@ -145,7 +155,7 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 				}
 				else
 				{
-					var position = GetPosition(positionMsg.SecurityId, positionMsg.PortfolioName, positionMsg.StrategyId, positionMsg.Side);
+					var position = await GetPositionAsync(positionMsg.SecurityId, positionMsg.PortfolioName, positionMsg.StrategyId, positionMsg.Side, cancellationToken);
 
 					if (position == null)
 						break;
@@ -167,73 +177,84 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 			}
 		}
 
-		base.OnInnerAdapterNewOutMessage(message);
+		await base.OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 
-	private bool ProcessSecurityLookup(SecurityLookupMessage msg)
+	private async ValueTask ProcessSecurityLookup(SecurityLookupMessage msg, CancellationToken cancellationToken)
 	{
 		if (msg == null)
 			throw new ArgumentNullException(nameof(msg));
 
 		if (/*!msg.IsSubscribe || */(msg.Adapter != null && msg.Adapter != this))
-			return base.OnSendInMessage(msg);
+		{
+			await base.OnSendInMessageAsync(msg, cancellationToken);
+			return;
+		}
 
 		var transId = msg.TransactionId;
 
-		foreach (var security in _securityStorage.Lookup(msg))
-			RaiseNewOutMessage(security.ToMessage(originalTransactionId: transId).SetSubscriptionIds(subscriptionId: transId));
+		await foreach (var security in _securityStorage.LookupAsync(msg).WithEnforcedCancellation(cancellationToken))
+			await RaiseNewOutMessageAsync(security.ToMessage(originalTransactionId: transId).SetSubscriptionIds(subscriptionId: transId), cancellationToken);
 
-		return base.OnSendInMessage(msg);
+		await base.OnSendInMessageAsync(msg, cancellationToken);
 	}
 
-	private bool ProcessBoardLookup(BoardLookupMessage msg)
+	private async ValueTask ProcessBoardLookup(BoardLookupMessage msg, CancellationToken cancellationToken)
 	{
 		if (msg == null)
 			throw new ArgumentNullException(nameof(msg));
 
 		if (!msg.IsSubscribe || (msg.Adapter != null && msg.Adapter != this))
-			return base.OnSendInMessage(msg);
+		{
+			await base.OnSendInMessageAsync(msg, cancellationToken);
+			return;
+		}
 
 		var transId = msg.TransactionId;
 
 		foreach (var board in _exchangeInfoProvider.LookupBoards2(msg))
-			RaiseNewOutMessage(board.SetSubscriptionIds(subscriptionId: transId));
+			await RaiseNewOutMessageAsync(board.SetSubscriptionIds(subscriptionId: transId), cancellationToken);
 
-		return base.OnSendInMessage(msg);
+		await base.OnSendInMessageAsync(msg, cancellationToken);
 	}
 
-	private bool ProcessPortfolioLookup(PortfolioLookupMessage msg)
+	private async ValueTask ProcessPortfolioLookup(PortfolioLookupMessage msg, CancellationToken cancellationToken)
 	{
 		if (msg == null)
 			throw new ArgumentNullException(nameof(msg));
 
 		if (!msg.IsSubscribe || (msg.Adapter != null && msg.Adapter != this))
-			return base.OnSendInMessage(msg);
+		{
+			await base.OnSendInMessageAsync(msg, cancellationToken);
+			return;
+		}
 
-		var now = CurrentTimeUtc;
+		var now = CurrentTime;
 		var transId = msg.TransactionId;
 
-		void SendOut<TMessage>(TMessage outMsg)
+		async ValueTask SendOutAsync<TMessage>(TMessage outMsg)
 			where TMessage : Message, ISubscriptionIdMessage
 		{
 			outMsg.SetSubscriptionIds(subscriptionId: transId);
 
-			if (outMsg is IServerTimeMessage timeMsg)
+			// What storage holds carries the time it was last changed; only a record that never
+			// recorded one is stamped with the time of the lookup.
+			if (outMsg is IServerTimeMessage timeMsg && timeMsg.ServerTime == default)
 				timeMsg.ServerTime = now;
 
 			outMsg.OfflineMode = MessageOfflineModes.Ignore;
-			RaiseNewOutMessage(outMsg);
+			await RaiseNewOutMessageAsync(outMsg, cancellationToken);
 		}
 
 		if (msg.StrategyId.IsEmpty())
 		{
 			foreach (var portfolio in _positionStorage.Portfolios.Filter(msg))
 			{
-				SendOut(portfolio.ToMessage(transId));
-				SendOut(portfolio.ToChangeMessage());
+				await SendOutAsync(portfolio.ToMessage(transId));
+				await SendOutAsync(portfolio.ToChangeMessage());
 			}
 		}
-		
+
 		foreach (var position in _positionStorage.Positions)
 		{
 			var posMsg = position.ToChangeMessage(transId);
@@ -241,18 +262,18 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 			if (!posMsg.IsMatch(msg, false))
 				continue;
 
-			SendOut(posMsg);
+			await SendOutAsync(posMsg);
 		}
 
-		return base.OnSendInMessage(msg);
+		await base.OnSendInMessageAsync(msg, cancellationToken);
 	}
 
-	private Position GetPosition(SecurityId securityId, string portfolioName, string strategyId, Sides? side)
+	private async ValueTask<Position> GetPositionAsync(SecurityId securityId, string portfolioName, string strategyId, Sides? side, CancellationToken cancellationToken)
 	{
-		var security = (!securityId.SecurityCode.IsEmpty() && !securityId.BoardCode.IsEmpty() ? _securityStorage.LookupById(securityId) : _securityStorage.Lookup(new Security
-		{
-			Code = securityId.SecurityCode,
-		}).FirstOrDefault()) ?? TryCreateSecurity(securityId);
+		var security = (!securityId.SecurityCode.IsEmpty() && !securityId.BoardCode.IsEmpty()
+			? await _securityStorage.LookupByIdAsync(securityId, cancellationToken)
+			: await _securityStorage.LookupAsync(new Security { Code = securityId.SecurityCode }).FirstOrDefaultAsync(cancellationToken))
+			?? await TryCreateSecurityAsync(securityId, cancellationToken);
 
 		if (security == null)
 			return null;
@@ -278,7 +299,7 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 		};
 	}
 
-	private Security TryCreateSecurity(SecurityId securityId)
+	private async ValueTask<Security> TryCreateSecurityAsync(SecurityId securityId, CancellationToken cancellationToken)
 	{
 		if (securityId.SecurityCode.IsEmpty() || securityId.BoardCode.IsEmpty())
 			return null;
@@ -290,23 +311,23 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 			Board = _exchangeInfoProvider.GetOrCreateBoard(securityId.BoardCode),
 		};
 
-		_securityStorage.Save(security, false);
+		await _securityStorage.SaveAsync(security, false, cancellationToken);
 
 		return security;
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(OverrideSecurityData), OverrideSecurityData);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		OverrideSecurityData = storage.GetValue(nameof(OverrideSecurityData), OverrideSecurityData);
 	}
@@ -314,21 +335,23 @@ public class StorageMetaInfoMessageAdapter : MessageAdapterWrapper
 	/// <summary>
 	/// Create a copy of <see cref="StorageMetaInfoMessageAdapter"/>.
 	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Copy.</returns>
-	public override IMessageChannel Clone()
+	public override async ValueTask<IMessageAdapter> CloneAsync(CancellationToken cancellationToken)
 	{
-		return new StorageMetaInfoMessageAdapter(InnerAdapter.TypedClone(), _securityStorage, _positionStorage, _exchangeInfoProvider, _storageProcessor)
+		return new StorageMetaInfoMessageAdapter(await InnerAdapter.CloneAsync(cancellationToken), _securityStorage, _positionStorage, _exchangeInfoProvider, _storageProcessor)
 		{
 			OverrideSecurityData = OverrideSecurityData,
 		};
 	}
 
 	/// <summary>
-	/// 
+	///
 	/// </summary>
 	/// <param name="message"></param>
-	public void SaveDirect(PositionChangeMessage message)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public ValueTask SaveDirectAsync(PositionChangeMessage message, CancellationToken cancellationToken = default)
 	{
-		OnInnerAdapterNewOutMessage(message);
+		return OnInnerAdapterNewOutMessageAsync(message, cancellationToken);
 	}
 }

@@ -1,20 +1,21 @@
 namespace StockSharp.Algo.Storages.Csv;
 
-using Ecng.Linq;
-
 /// <summary>
 /// The CSV storage of trading objects.
 /// </summary>
-public class CsvEntityRegistry : IEntityRegistry
+public class CsvEntityRegistry : AsyncDisposable, IEntityRegistry
 {
-	private class ExchangeCsvList(CsvEntityRegistry registry) : CsvEntityList<string, Exchange>(registry, "exchange.csv")
+	private class ExchangeCsvList(CsvEntityRegistry registry, ChannelExecutor executor) : CsvEntityList<string, Exchange>(registry, "exchange.csv", executor)
 	{
 		protected override string GetKey(Exchange item)
 		{
 			return item.Name;
 		}
 
-		protected override Exchange Read(FastCsvReader reader)
+		protected override ValueTask<Exchange> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
+			=> new(Read(reader));
+
+		private Exchange Read(FastCsvReader reader)
 		{
 			var board = new Exchange
 			{
@@ -34,20 +35,20 @@ public class CsvEntityRegistry : IEntityRegistry
 			return board;
 		}
 
-		protected override void Write(CsvFileWriter writer, Exchange data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, Exchange data, CancellationToken cancellationToken)
 		{
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				data.Name,
 				data.CountryCode.To<string>(),
 				string.Empty/*data.EngName*/,
 				string.Empty/*data.RusName*/,
 				data.FullNameLoc,
-			]);
+			], cancellationToken);
 		}
 	}
 
-	private class ExchangeBoardCsvList(CsvEntityRegistry registry) : CsvEntityList<string, ExchangeBoard>(registry, "exchangeboard.csv")
+	private class ExchangeBoardCsvList(CsvEntityRegistry registry, ChannelExecutor executor) : CsvEntityList<string, ExchangeBoard>(registry, "exchangeboard.csv", executor)
 	{
 		protected override string GetKey(ExchangeBoard item)
 		{
@@ -59,18 +60,18 @@ public class CsvEntityRegistry : IEntityRegistry
 			return Registry.Exchanges.ReadById(exchangeCode) ?? throw new InvalidOperationException(LocalizedStrings.BoardNotFound.Put(exchangeCode));
 		}
 
-		protected override ExchangeBoard Read(FastCsvReader reader)
+		protected override async ValueTask<ExchangeBoard> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
 		{
-			var msg = reader.ReadBoard(Registry.Encoding);
+			var msg = await reader.ReadBoardAsync(Registry.Encoding, cancellationToken);
 
 			var board = msg.ToBoard();
 			board.Exchange = GetExchange(msg.ExchangeCode);
 			return board;
 		}
 
-		protected override void Write(CsvFileWriter writer, ExchangeBoard data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, ExchangeBoard data, CancellationToken cancellationToken)
 		{
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				data.Code,
 				data.Exchange.Name,
@@ -85,14 +86,14 @@ public class CsvEntityRegistry : IEntityRegistry
 				data.WorkingTime.SpecialDays.EncodeToString(),
 				string.Empty,
 				data.WorkingTime.IsEnabled.ToString(),
-			]);
+			], cancellationToken);
 		}
 	}
 
 	private class SecurityCsvList : CsvEntityList<SecurityId, Security>, IStorageSecurityList
 	{
-		public SecurityCsvList(CsvEntityRegistry registry)
-			: base(registry, "security.csv")
+		public SecurityCsvList(CsvEntityRegistry registry, ChannelExecutor executor)
+			: base(registry, "security.csv", executor)
 		{
 			AddedRange += s => _added?.Invoke(s);
 			RemovedRange += s => _removed?.Invoke(s);
@@ -120,7 +121,7 @@ public class CsvEntityRegistry : IEntityRegistry
 
 		ValueTask<Security> ISecurityProvider.LookupByIdAsync(SecurityId id, CancellationToken cancellationToken) => new(GetById(id));
 
-		IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
+		IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria)
 		{
 			Security[] arr;
 
@@ -128,7 +129,7 @@ public class CsvEntityRegistry : IEntityRegistry
 
 			if (secId == default || secId.BoardCode.IsEmpty())
 			{
-				lock (SyncRoot)
+				using (EnterScope())
 					arr = [.. this.Filter(criteria)];
 			}
 			else
@@ -137,18 +138,14 @@ public class CsvEntityRegistry : IEntityRegistry
 				arr = security == null ? [] : [security];
 			}
 
-			return arr.ToAsyncEnumerable2(cancellationToken);
+			return new SyncAsyncEnumerable<Security>(arr);
 		}
 
 		ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
 			=> new(GetById(id)?.ToMessage());
 
-		async IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, [EnumeratorCancellation]CancellationToken cancellationToken)
-		{
-			await foreach (var item in ((ISecurityProvider)this).LookupAsync(criteria, cancellationToken).WithEnforcedCancellation(cancellationToken))
-				yield return item.ToMessage();
-		}
-
+		IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria)
+			=> ((ISecurityProvider)this).LookupAsync(criteria).Select(s => s.ToMessage());
 
 		ValueTask ISecurityStorage.SaveAsync(Security security, bool forced, CancellationToken cancellationToken)
 		{
@@ -171,23 +168,18 @@ public class CsvEntityRegistry : IEntityRegistry
 		}
 
 		ValueTask ISecurityStorage.DeleteByAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
-		{
-			if (criteria is null)
-				throw new ArgumentNullException(nameof(criteria));
+			=> DeleteRangeAsync(this.Filter(criteria), cancellationToken);
 
-			cancellationToken.ThrowIfCancellationRequested();
-			this.Filter(criteria).ForEach(s => Remove(s));
-			return default;
-		}
-
-		ValueTask ISecurityStorage.DeleteRangeAsync(IEnumerable<Security> securities, CancellationToken cancellationToken)
+		public ValueTask DeleteRangeAsync(IEnumerable<Security> securities, CancellationToken cancellationToken)
 		{
 			if (securities is null)
 				throw new ArgumentNullException(nameof(securities));
 
+			var arr = securities.ToArray();
+
 			cancellationToken.ThrowIfCancellationRequested();
-			RemoveRange(securities);
-			OnRemovedRange(securities);
+			RemoveRange(arr);
+			OnRemovedRange(arr);
 			return default;
 		}
 
@@ -389,7 +381,10 @@ public class CsvEntityRegistry : IEntityRegistry
 			UpdateCache(_cache[item.ToSecurityId()], item);
 		}
 
-		protected override Security Read(FastCsvReader reader)
+		protected override ValueTask<Security> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
+			=> new(Read(reader));
+
+		private Security Read(FastCsvReader reader)
 		{
 			var msg = reader.ReadSecurity();
 
@@ -435,9 +430,9 @@ public class CsvEntityRegistry : IEntityRegistry
 			};
 		}
 
-		protected override void Write(CsvFileWriter writer, Security data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, Security data, CancellationToken cancellationToken)
 		{
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				data.Id,
 				data.Name,
@@ -478,7 +473,7 @@ public class CsvEntityRegistry : IEntityRegistry
 				data.PrimaryId,
 				data.SettlementType.To<string>(),
 				data.OptionStyle.To<string>(),
-			]);
+			], cancellationToken);
 		}
 
 		public override void Save(Security entity, bool forced)
@@ -487,10 +482,10 @@ public class CsvEntityRegistry : IEntityRegistry
 
 			if (board is not null)
 			{
-				lock (Registry.Exchanges.SyncRoot)
+				using (Registry.Exchanges.EnterScope())
 					Registry.Exchanges.TryAdd(board.Exchange);
 
-				lock (Registry.ExchangeBoards.SyncRoot)
+				using (Registry.ExchangeBoards.EnterScope())
 					Registry.ExchangeBoards.TryAdd(board);
 			}
 
@@ -500,14 +495,17 @@ public class CsvEntityRegistry : IEntityRegistry
 		#endregion
 	}
 
-	private class PortfolioCsvList(CsvEntityRegistry registry) : CsvEntityList<string, Portfolio>(registry, "portfolio.csv")
+	private class PortfolioCsvList(CsvEntityRegistry registry, ChannelExecutor executor) : CsvEntityList<string, Portfolio>(registry, "portfolio.csv", executor)
 	{
 		protected override string GetKey(Portfolio item)
 		{
 			return item.Name;
 		}
 
-		protected override Portfolio Read(FastCsvReader reader)
+		protected override ValueTask<Portfolio> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
+			=> new(Read(reader));
+
+		private Portfolio Read(FastCsvReader reader)
 		{
 			var portfolio = new Portfolio
 			{
@@ -553,9 +551,9 @@ public class CsvEntityRegistry : IEntityRegistry
 			return boardCode.IsEmpty() ? null : Registry.GetBoard(boardCode);
 		}
 
-		protected override void Write(CsvFileWriter writer, Portfolio data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, Portfolio data, CancellationToken cancellationToken)
 		{
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				data.Name,
 				data.Board?.Code,
@@ -576,11 +574,11 @@ public class CsvEntityRegistry : IEntityRegistry
 				data.CommissionMaker.To<string>(),
 				data.CommissionTaker.To<string>(),
 				/*data.InternalId.To<string>()*/string.Empty,
-			]);
+			], cancellationToken);
 		}
 	}
 
-	private class PositionCsvList(CsvEntityRegistry registry) : CsvEntityList<(Portfolio, Security, string, Sides?), Position>(registry, "position.csv"), IStoragePositionList
+	private class PositionCsvList(CsvEntityRegistry registry, ChannelExecutor executor) : CsvEntityList<(Portfolio, Security, string, Sides?), Position>(registry, "position.csv", executor), IStoragePositionList
 	{
 		protected override (Portfolio, Security, string, Sides?) GetKey(Position item)
 			=> CreateKey(item.Portfolio, item.Security, item.StrategyId, item.Side);
@@ -599,7 +597,10 @@ public class CsvEntityRegistry : IEntityRegistry
 			return security ?? throw new InvalidOperationException(LocalizedStrings.SecurityNoFound.Put(id));
 		}
 
-		protected override Position Read(FastCsvReader reader)
+		protected override ValueTask<Position> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
+			=> new(Read(reader));
+
+		private Position Read(FastCsvReader reader)
 		{
 			var pfName = reader.ReadString();
 			var secId = reader.ReadString();
@@ -664,9 +665,9 @@ public class CsvEntityRegistry : IEntityRegistry
 			return position;
 		}
 
-		protected override void Write(CsvFileWriter writer, Position data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, Position data, CancellationToken cancellationToken)
 		{
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				data.Portfolio.Name,
 				data.Security.Id,
@@ -701,7 +702,7 @@ public class CsvEntityRegistry : IEntityRegistry
 				data.StrategyId,
 				data.Side.To<string>(),
 				data.LiquidationPrice.To<string>(),
-			]);
+			], cancellationToken);
 		}
 
 		public Position GetPosition(Portfolio portfolio, Security security, string strategyId, Sides? side, string clientCode = "", string depoName = "", TPlusLimits? limit = null)
@@ -711,12 +712,12 @@ public class CsvEntityRegistry : IEntityRegistry
 			=> (portfolio, security, strategyId?.ToLowerInvariant() ?? string.Empty, side);
 	}
 
-	private class SubscriptionCsvList(CsvEntityRegistry registry) : CsvEntityList<(SecurityId, DataType), MarketDataMessage>(registry, "subscription.csv")
+	private class SubscriptionCsvList(CsvEntityRegistry registry, ChannelExecutor executor) : CsvEntityList<(SecurityId, DataType), MarketDataMessage>(registry, "subscription.csv", executor)
 	{
 		protected override (SecurityId, DataType) GetKey(MarketDataMessage item)
 			=> (item.SecurityId, item.DataType2);
 
-		protected override void Write(CsvFileWriter writer, MarketDataMessage data)
+		protected override ValueTask WriteAsync(CsvFileWriter writer, MarketDataMessage data, CancellationToken cancellationToken)
 		{
 			if (data == null)
 				throw new ArgumentNullException(nameof(data));
@@ -727,7 +728,7 @@ public class CsvEntityRegistry : IEntityRegistry
 			var (type, arg) = data.DataType2.FormatToString();
 			var buildFromTuples = data.BuildFrom?.FormatToString();
 
-			writer.WriteRow(
+			return writer.WriteRowAsync(
 			[
 				string.Empty,//data.TransactionId.To<string>(),
 				data.SecurityId.SecurityCode,
@@ -753,10 +754,13 @@ public class CsvEntityRegistry : IEntityRegistry
 				data.DoNotBuildOrderBookIncrement.To<string>(),
 				data.Fields?.Select(f => ((int)f).To<string>()).JoinComma(),
 				data.FillGaps.To<string>(),
-			]);
+			], cancellationToken);
 		}
 
-		protected override MarketDataMessage Read(FastCsvReader reader)
+		protected override ValueTask<MarketDataMessage> ReadAsync(FastCsvReader reader, CancellationToken cancellationToken)
+			=> new(Read(reader));
+
+		private MarketDataMessage Read(FastCsvReader reader)
 		{
 			reader.Skip();
 
@@ -831,6 +835,11 @@ public class CsvEntityRegistry : IEntityRegistry
 	/// </summary>
 	public string Path { get; set; }
 
+	/// <summary>
+	/// File system.
+	/// </summary>
+	public IFileSystem FileSystem { get; }
+
 	private Encoding _encoding = Encoding.UTF8;
 
 	/// <summary>
@@ -840,27 +849,6 @@ public class CsvEntityRegistry : IEntityRegistry
 	{
 		get => _encoding;
 		set => _encoding = value ?? throw new ArgumentNullException(nameof(value));
-	}
-
-	private DelayAction _delayAction = new(ex => ex.LogError());
-
-	/// <inheritdoc />
-	public virtual DelayAction DelayAction
-	{
-		get => _delayAction;
-		set
-		{
-			_delayAction = value ?? throw new ArgumentNullException(nameof(value));
-			UpdateDelayAction();
-		}
-	}
-
-	private void UpdateDelayAction()
-	{
-		foreach (var csvList in _csvLists)
-		{
-			csvList.DelayAction = _delayAction;
-		}
 	}
 
 	private readonly ExchangeCsvList _exchanges;
@@ -900,18 +888,31 @@ public class CsvEntityRegistry : IEntityRegistry
 	/// Initializes a new instance of the <see cref="CsvEntityRegistry"/>.
 	/// </summary>
 	/// <param name="path">The path to data directory.</param>
-	public CsvEntityRegistry(string path)
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	[Obsolete("Use IFileSystem overload.")]	
+	public CsvEntityRegistry(string path, ChannelExecutor executor)
+		: this(Paths.FileSystem, path, executor)
 	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="CsvEntityRegistry"/>.
+	/// </summary>
+	/// <param name="fileSystem"><see cref="IFileSystem"/></param>
+	/// <param name="path">The path to data directory.</param>
+	/// <param name="executor">Sequential operation executor for disk access synchronization.</param>
+	public CsvEntityRegistry(IFileSystem fileSystem, string path, ChannelExecutor executor)
+	{
+		FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
 		Path = path ?? throw new ArgumentNullException(nameof(path));
+		var exec = executor ?? throw new ArgumentNullException(nameof(executor));
 
-		Add(_exchanges = new ExchangeCsvList(this));
-		Add(_exchangeBoards = new ExchangeBoardCsvList(this));
-		Add(_securities = new SecurityCsvList(this));
-		Add(_portfolios = new PortfolioCsvList(this));
-		Add(_positions = new PositionCsvList(this));
-		Add(_subscriptions = new SubscriptionCsvList(this));
-
-		UpdateDelayAction();
+		Add(_exchanges = new ExchangeCsvList(this, exec));
+		Add(_exchangeBoards = new ExchangeBoardCsvList(this, exec));
+		Add(_securities = new SecurityCsvList(this, exec));
+		Add(_portfolios = new PortfolioCsvList(this, exec));
+		Add(_positions = new PositionCsvList(this, exec));
+		Add(_subscriptions = new SubscriptionCsvList(this, exec));
 
 		PositionStorage = new PositionStorage(this);
 	}
@@ -932,9 +933,9 @@ public class CsvEntityRegistry : IEntityRegistry
 	}
 
 	/// <inheritdoc />
-	public IDictionary<object, Exception> Init()
+	public async ValueTask<Dictionary<object, Exception>> InitAsync(CancellationToken cancellationToken)
 	{
-		Directory.CreateDirectory(Path);
+		FileSystem.CreateDirectory(Path);
 
 		var errors = new Dictionary<object, Exception>();
 
@@ -943,7 +944,7 @@ public class CsvEntityRegistry : IEntityRegistry
 			try
 			{
 				var listErrors = new List<Exception>();
-				list.Init(listErrors);
+				await list.InitAsync(listErrors, cancellationToken);
 
 				if (listErrors.Count > 0)
 					errors.Add(list, listErrors.SingleOrAggr());
@@ -971,4 +972,8 @@ public class CsvEntityRegistry : IEntityRegistry
 
 		return board;
 	}
+
+	/// <inheritdoc />
+	protected override ValueTask DisposeManaged()
+		=> _csvLists.Select(list => list.DisposeAsync()).WhenAll();
 }

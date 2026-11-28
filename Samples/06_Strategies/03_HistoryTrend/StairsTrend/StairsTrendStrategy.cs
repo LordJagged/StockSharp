@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 
+using Ecng.Common;
+
 using StockSharp.Algo.Strategies;
 using StockSharp.BusinessEntities;
 using StockSharp.Messages;
@@ -96,12 +98,12 @@ namespace StockSharp.Samples.Strategies.HistoryTrend
 			// Buy after Length consecutive bullish candles
 			if (_bullLength >= Length && Position <= 0)
 			{
-				BuyMarket(Volume + Math.Abs(Position));
+				BuyMarket(Volume + Position.Abs());
 			}
 			// Sell after Length consecutive bearish candles
 			else if (_bearLength >= Length && Position >= 0)
 			{
-				SellMarket(Volume + Math.Abs(Position));
+				SellMarket(Volume + Position.Abs());
 			}
 		}
 	}

@@ -2,6 +2,44 @@ namespace StockSharp.Algo;
 
 partial class Connector
 {
+	private async ValueTask ApplySubscriptionManagerActionsAsync(ConnectorSubscriptionManager.Actions actions, CancellationToken cancellationToken)
+	{
+		if (actions == null)
+			throw new ArgumentNullException(nameof(actions));
+
+		foreach (var action in actions.Items)
+		{
+			switch (action.Type)
+			{
+				case ConnectorSubscriptionManager.Actions.Item.Types.SendInMessage:
+					await SendInMessageAsync(action.Message, cancellationToken);
+					break;
+				case ConnectorSubscriptionManager.Actions.Item.Types.AddOrderStatus:
+					_entityCache.AddOrderStatusTransactionId(action.TransactionId);
+					break;
+				case ConnectorSubscriptionManager.Actions.Item.Types.RemoveOrderStatus:
+					_entityCache.RemoveOrderStatusTransactionId(action.TransactionId);
+					break;
+				default:
+					throw new ArgumentOutOfRangeException(nameof(actions), action.Type, LocalizedStrings.InvalidValue);
+			}
+		}
+	}
+
+	private void ApplySubscriptionManagerActions(ConnectorSubscriptionManager.Actions actions)
+		=> AsyncHelper.Run(() => ApplySubscriptionManagerActionsAsync(actions, default));
+
+	/// <inheritdoc />
+	public IEnumerable<Subscription> Subscriptions => _subscriptionManager.Subscriptions;
+
+	/// <inheritdoc />
+	public void Subscribe(Subscription subscription)
+		=> ApplySubscriptionManagerActions(_subscriptionManager.Subscribe(subscription));
+
+	/// <inheritdoc />
+	public void UnSubscribe(Subscription subscription)
+		=> ApplySubscriptionManagerActions(_subscriptionManager.UnSubscribe(subscription));
+
 	/// <inheritdoc />
 	[Obsolete("Use OwnTradeReceived event.")]
 	public event Action<MyTrade> NewMyTrade;
@@ -59,7 +97,11 @@ partial class Connector
 	public event Action<Position> PositionChanged;
 
 	/// <inheritdoc />
+	[Obsolete("Use NewOutMessageAsync event.")]
 	public event Action<Message> NewMessage;
+
+	/// <inheritdoc />
+	public event Func<Message, CancellationToken, ValueTask> NewOutMessageAsync;
 
 	/// <inheritdoc />
 	public event Action<TimeSpan> CurrentTimeChanged;
@@ -276,11 +318,19 @@ partial class Connector
 	/// <summary>
 	/// To call the event <see cref="Disconnected"/>.
 	/// </summary>
-	private void RaiseDisconnected()
+	private async ValueTask RaiseDisconnectedAsync(CancellationToken cancellationToken)
 	{
 		ConnectionState = ConnectionStates.Disconnected;
+		await OnDisconnectedAsync(cancellationToken);
 		Disconnected?.Invoke();
 	}
+
+	/// <summary>
+	/// Called once the connection is closed, before <see cref="Disconnected"/> is raised.
+	/// </summary>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="ValueTask"/></returns>
+	protected virtual ValueTask OnDisconnectedAsync(CancellationToken cancellationToken) => default;
 
 	/// <summary>
 	/// To call the event <see cref="DisconnectedEx"/>.
@@ -502,6 +552,8 @@ partial class Connector
 		if (subscription == null)
 			throw new ArgumentNullException(nameof(subscription));
 
+		ReleaseLevel1Ownership(subscription);
+
 		SubscriptionStopped?.Invoke(subscription, error);
 	}
 
@@ -530,14 +582,10 @@ partial class Connector
 		RaiseSubscriptionOnline(subscription);
 	}
 
-	/// <summary>
-	/// To call the event <see cref="NewMessage"/>.
-	/// </summary>
-	/// <param name="message">A new message.</param>
-	private void RaiseNewMessage(Message message)
+	private ValueTask RaiseNewMessage(Message message, CancellationToken cancellationToken)
 	{
 		NewMessage?.Invoke(message);
-		_newOutMessage?.Invoke(message);
+		return NewOutMessageAsync.InvokeAsync(message, cancellationToken);
 	}
 
 	private void RaiseValuesChanged(Security security, IEnumerable<KeyValuePair<Level1Fields, object>> changes, DateTime serverTime, DateTime localTime)
@@ -586,7 +634,7 @@ partial class Connector
 		foreach (var subscription in subscriptions)
 		{
 			anyOnline = anyOnline == true || subscription.State == SubscriptionStates.Online;
-			anyCanOnline = anyCanOnline == true || (subscription.State == SubscriptionStates.Active && subscription.To is null);
+			anyCanOnline = anyCanOnline == true || (subscription.State == SubscriptionStates.Active && !subscription.SubscriptionMessage.IsHistoryOnly());
 
 			evt?.Invoke(subscription, entity);
 			RaiseSubscriptionReceived(subscription, entity);

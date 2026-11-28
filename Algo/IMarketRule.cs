@@ -298,8 +298,15 @@ public abstract class MarketRule<TToken, TArg> : BaseLogReceiver, IMarketRule
 	/// <param name="arg">The value, which will be sent to processor, registered through <see cref="Do(Action{TArg})"/>.</param>
 	protected virtual void Activate(TArg arg)
 	{
-		if (!IsReady || IsSuspended)
+		CheckOnReady();
+
+		// Asked before the container: a rule a stopping container turned away is suspended and simply
+		// does not act, while a rule nobody ever applied is a mistake worth reporting.
+		if (IsSuspended)
 			return;
+
+		if (Container is null)
+			throw new InvalidOperationException($"Rule '{Name}' no container.");
 
 		_arg = arg;
 		_container.ActivateRule(this, _process);
@@ -338,7 +345,16 @@ public abstract class MarketRule<TToken, TArg> : BaseLogReceiver, IMarketRule
 
 	bool IMarketRule.CanFinish()
 	{
+		if (IsDisposed)
+			return true;
+
 		return !IsActive && IsReady && _canFinish();
+	}
+
+	private void CheckOnReady()
+	{
+		if (IsDisposed)
+			throw new ObjectDisposedException(Name);
 	}
 
 	/// <inheritdoc />
@@ -349,11 +365,13 @@ public abstract class MarketRule<TToken, TArg> : BaseLogReceiver, IMarketRule
 
 	IMarketRule IMarketRule.Until(Func<bool> canFinish)
 	{
+		CheckOnReady();
 		return Until(canFinish);
 	}
 
 	IMarketRule IMarketRule.Do(Action action)
 	{
+		CheckOnReady();
 		return Do(action);
 	}
 
@@ -362,11 +380,14 @@ public abstract class MarketRule<TToken, TArg> : BaseLogReceiver, IMarketRule
 		if (action == null)
 			throw new ArgumentNullException(nameof(action));
 
+		CheckOnReady();
+
 		return Do(arg => action(arg));
 	}
 
 	IMarketRule IMarketRule.Do<TResult>(Func<TResult> action)
 	{
+		CheckOnReady();
 		return Do(action);
 	}
 }

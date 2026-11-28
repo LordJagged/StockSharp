@@ -4,7 +4,7 @@ using StockSharp.Algo.Candles;
 using StockSharp.Algo.Candles.Compression;
 
 [TestClass]
-public class CandleTests
+public class CandleTests : BaseTestClass
 {
 	[TestMethod]
 	public void SmallTimeFrame()
@@ -115,19 +115,21 @@ public class CandleTests
 	}
 
 	[TestMethod]
-	public void Storage()
+	public async Task Storage()
 	{
 		var secId = Paths.HistoryDefaultSecurity.ToSecurityId();
 		var tf = TimeSpan.FromMinutes(1);
-		var storageRegistry = Helper.GetStorage(Paths.HistoryDataPath);
+		var fs = Helper.FileSystem;
+		var storageRegistry = fs.GetStorage(Paths.HistoryDataPath);
+		var token = CancellationToken;
 
-		var loadedCandles = storageRegistry.GetTimeFrameCandleMessageStorage(secId, tf).Load(Paths.HistoryBeginDate, Paths.HistoryBeginDate.AddDays(1)).ToArray();
+		var loadedCandles = await storageRegistry.GetTimeFrameCandleMessageStorage(secId, tf).LoadAsync(Paths.HistoryBeginDate, Paths.HistoryBeginDate.AddDays(1)).ToArrayAsync(token);
 
 		var sub = new Subscription(tf.TimeFrame(), new SecurityMessage { SecurityId = secId });
 		var mdMsg = sub.MarketData;
 		mdMsg.IsFinishedOnly = false;
 
-		var loadedTicks = storageRegistry.GetTickMessageStorage(secId).Load(loadedCandles.First().OpenTime, loadedCandles.Last().OpenTime + tf.AddMicroseconds(-1)).ToArray();
+		var loadedTicks = await storageRegistry.GetTickMessageStorage(secId).LoadAsync(loadedCandles.First().OpenTime, loadedCandles.Last().OpenTime + tf.AddMicroseconds(-1)).ToArrayAsync(token);
 		var buildedCandles = loadedTicks.ToCandles(mdMsg).ToArray();
 
 		buildedCandles.CompareCandles(loadedCandles, checkExtended: false);
@@ -408,7 +410,12 @@ public class CandleTests
 		var sub = new CandleBuilderSubscription(md);
 		var transform = new TickCandleBuilderValueTransform();
 
-		var now = DateTime.UtcNow;
+		// Anchored to the start of a minute rather than taken from the clock: the ticks below sit
+		// one second and one minute from it, and a start that happened to fall in the last second
+		// of a minute would put the second tick in the next candle - the builder then returns the
+		// finished one as well, and every assertion here expecting a single candle fails. Roughly
+		// one run in sixty.
+		var now = DateTime.UtcNow.Truncate(TimeSpan.FromMinutes(1));
 
 		var tick1 = new ExecutionMessage
 		{
@@ -525,6 +532,295 @@ public class CandleTests
 		big.PriceLevels.Count().AssertEqual(4);
 	}
 
+	private static BiggerTimeFrameCandleCompressor CreateMinuteCompressor(int bigMinutes, bool isCalcVolumeProfile = false)
+		=> CreateCompressor(TimeSpan.FromMinutes(bigMinutes), TimeSpan.FromMinutes(1), isCalcVolumeProfile);
+
+	private static BiggerTimeFrameCandleCompressor CreateCompressor(TimeSpan timeFrame, TimeSpan source, bool isCalcVolumeProfile = false)
+	{
+		var builder = new CandleBuilderProvider(new InMemoryExchangeInfoProvider()).Get(typeof(TimeFrameCandleMessage));
+
+		return new(new MarketDataMessage
+		{
+			SecurityId = Helper.CreateSecurityId(),
+			DataType2 = timeFrame.TimeFrame(),
+			IsCalcVolumeProfile = isCalcVolumeProfile,
+		}, builder, source.TimeFrame());
+	}
+
+	// A finished source candle of the given time frame.
+	private static TimeFrameCandleMessage SourceCandle(DateTime openTime, TimeSpan timeFrame, decimal volume)
+		=> new()
+		{
+			TypedArg = timeFrame,
+			OpenTime = openTime,
+			CloseTime = openTime + timeFrame,
+			HighTime = openTime,
+			LowTime = openTime,
+			OpenPrice = 100,
+			HighPrice = 100,
+			LowPrice = 100,
+			ClosePrice = 100,
+			TotalVolume = volume,
+			State = CandleStates.Finished,
+		};
+
+	private static TimeFrameCandleMessage[] Compress(BiggerTimeFrameCandleCompressor compressor, params TimeFrameCandleMessage[] sources)
+		=> [.. sources.SelectMany(s => compressor.Process(s).Select(c => (TimeFrameCandleMessage)c.TypedClone()))];
+
+	// The latest state of each built candle, in the order the candles opened.
+	private static TimeFrameCandleMessage[] Latest(IEnumerable<TimeFrameCandleMessage> changes)
+		=> [.. changes.GroupBy(c => c.OpenTime).Select(g => g.Last()).OrderBy(c => c.OpenTime)];
+
+	[TestMethod]
+	public void Compress_Months_FollowTheCalendar()
+	{
+		var compressor = CreateCompressor(TimeSpan.FromTicks(TimeHelper.TicksPerMonth), TimeSpan.FromDays(1));
+		static DateTime day(int month, int day) => new DateTime(2024, month, day).UtcKind();
+
+		var candles = Latest(Compress(compressor,
+			SourceCandle(day(1, 30), TimeSpan.FromDays(1), 1),
+			SourceCandle(day(1, 31), TimeSpan.FromDays(1), 2),
+			SourceCandle(day(2, 1), TimeSpan.FromDays(1), 4),
+			SourceCandle(day(2, 29), TimeSpan.FromDays(1), 8),
+			SourceCandle(day(3, 1), TimeSpan.FromDays(1), 16)));
+
+		candles.Select(c => c.OpenTime).ToArray().AssertEqual([day(1, 1), day(2, 1), day(3, 1)]);
+		candles.Select(c => c.TotalVolume).ToArray().AssertEqual([3m, 12m, 16m]);
+		candles[0].State.AssertEqual(CandleStates.Finished);
+		candles[1].State.AssertEqual(CandleStates.Finished);
+	}
+
+	[TestMethod]
+	public void Compress_MonthsWithoutData_AreEmptyMonthsOfTheCalendar()
+	{
+		var compressor = CreateCompressor(TimeSpan.FromTicks(TimeHelper.TicksPerMonth), TimeSpan.FromDays(1));
+		static DateTime day(int month, int day) => new DateTime(2024, month, day).UtcKind();
+
+		var empty = Compress(compressor,
+			SourceCandle(day(1, 15), TimeSpan.FromDays(1), 1),
+			SourceCandle(day(4, 10), TimeSpan.FromDays(1), 1)).Where(c => c.State == CandleStates.None).ToArray();
+
+		empty.Select(c => c.OpenTime).ToArray().AssertEqual([day(2, 1), day(3, 1)]);
+		empty.Select(c => c.CloseTime).ToArray().AssertEqual([day(3, 1), day(4, 1)]);
+	}
+
+	// Candles of several days are the same whichever day the data starts on.
+	[TestMethod]
+	public void Compress_ThreeDays_DoNotDependOnTheFirstDayOfTheData()
+	{
+		var start = new DateTime(2024, 1, 1).UtcKind();
+
+		DateTime openOfTheSixthDay(int firstDay)
+		{
+			var compressor = CreateCompressor(TimeSpan.FromDays(3), TimeSpan.FromDays(1));
+			var sources = Enumerable.Range(firstDay, 6 - firstDay).Select(d => SourceCandle(start.AddDays(d), TimeSpan.FromDays(1), 1)).ToArray();
+
+			return Latest(Compress(compressor, sources)).Last().OpenTime;
+		}
+
+		var opens = Enumerable.Range(0, 3).Select(openOfTheSixthDay).ToArray();
+
+		opens.Distinct().Count().AssertEqual(1, $"The candle of the sixth day opens at {opens.Select(o => o.ToString("u")).JoinComma()}");
+	}
+
+	// A time frame that does not divide a day starts anew each day, so the day's last candle ends at midnight.
+	[TestMethod]
+	public void Compress_FiveHours_TheLastCandleOfADayEndsAtMidnight()
+	{
+		var compressor = CreateCompressor(TimeSpan.FromHours(5), TimeSpan.FromHours(1));
+		var day = new DateTime(2024, 1, 1).UtcKind();
+
+		var candles = Latest(Compress(compressor,
+			[.. Enumerable.Range(20, 6).Select(h => SourceCandle(day.AddHours(h), TimeSpan.FromHours(1), 1))]));
+
+		candles.Select(c => c.OpenTime).ToArray().AssertEqual([day.AddHours(20), day.AddDays(1)]);
+		candles.Select(c => c.TotalVolume).ToArray().AssertEqual([4m, 2m]);
+		candles[0].State.AssertEqual(CandleStates.Finished);
+	}
+
+	[TestMethod]
+	public void ShiftCandleOpenTime_Months_StepByTheCalendar()
+	{
+		var month = TimeSpan.FromTicks(TimeHelper.TicksPerMonth);
+		static DateTime first(int month) => new DateTime(2024, month, 1).UtcKind();
+
+		month.ShiftCandleOpenTime(first(1), 1, TimeZoneInfo.Utc, new()).AssertEqual(first(2));
+		month.ShiftCandleOpenTime(first(1), 3, TimeZoneInfo.Utc, new()).AssertEqual(first(4));
+		month.ShiftCandleOpenTime(first(3), -2, TimeZoneInfo.Utc, new()).AssertEqual(first(1));
+	}
+
+	[TestMethod]
+	public void ShiftCandleOpenTime_TheLastFiveHoursOfADay_AreFollowedByTheNextDay()
+	{
+		var tf = TimeSpan.FromHours(5);
+		var day = new DateTime(2024, 1, 1).UtcKind();
+
+		tf.ShiftCandleOpenTime(day.AddHours(20), 1, TimeZoneInfo.Utc, new()).AssertEqual(day.AddDays(1));
+		tf.ShiftCandleOpenTime(day.AddDays(1), -1, TimeZoneInfo.Utc, new()).AssertEqual(day.AddHours(20));
+	}
+
+	[TestMethod]
+	public void CandleBounds_ThreeDays_AreThoseOfEveryDayOfTheCandle()
+	{
+		var tf = TimeSpan.FromDays(3);
+		var bounds = tf.GetCandleBounds(new DateTime(2024, 1, 1, 12, 0, 0).UtcKind());
+
+		(bounds.Max - bounds.Min).AssertEqual(tf);
+
+		for (var day = bounds.Min; day < bounds.Max; day = day.AddDays(1))
+		{
+			var dayBounds = tf.GetCandleBounds(day.AddHours(12));
+
+			dayBounds.Min.AssertEqual(bounds.Min);
+			dayBounds.Max.AssertEqual(bounds.Max);
+		}
+
+		tf.GetCandleBounds(bounds.Max).Min.AssertEqual(bounds.Max);
+	}
+
+	[TestMethod]
+	[CLSCompliant(false)]
+	[DataRow(5 * 60, 22 * 60, 20 * 60)]
+	[DataRow(7, 23 * 60 + 57, 23 * 60 + 55)]
+	public void CandleBounds_ATimeFrameThatDoesNotDivideADay_EndsTheDayAtMidnight(int timeFrameMinutes, int minuteOfDay, int openMinute)
+	{
+		var day = new DateTime(2024, 1, 1).UtcKind();
+
+		var bounds = TimeSpan.FromMinutes(timeFrameMinutes).GetCandleBounds(day.AddMinutes(minuteOfDay));
+
+		bounds.Min.AssertEqual(day.AddMinutes(openMinute));
+		bounds.Max.AssertEqual(day.AddDays(1));
+	}
+
+	// A forming minute as a source sends it: again with every change, carrying the minute's totals so far.
+	private static TimeFrameCandleMessage Minute(int minute, decimal open, decimal high, decimal low, decimal close, decimal volume)
+	{
+		var start = new DateTime(2020, 1, 1, 0, 0, 0).UtcKind();
+
+		return new()
+		{
+			OpenTime = start.AddMinutes(minute),
+			CloseTime = start.AddMinutes(minute + 1),
+			HighTime = start.AddMinutes(minute),
+			LowTime = start.AddMinutes(minute),
+			OpenPrice = open,
+			HighPrice = high,
+			LowPrice = low,
+			ClosePrice = close,
+			TotalVolume = volume,
+			State = CandleStates.Active,
+		};
+	}
+
+	[TestMethod]
+	public void PriceLevels_UpdatesOfAMinute_CountItOnce()
+	{
+		var compressor = CreateMinuteCompressor(5, true);
+
+		compressor.Process(Minute(0, 100, 100, 100, 100, 10)).ToArray();
+		compressor.Process(Minute(1, 101, 101, 101, 101, 5)).ToArray();
+		var big = compressor.Process(Minute(1, 101, 102, 101, 102, 8)).Cast<TimeFrameCandleMessage>().Single();
+
+		big.TotalVolume.AreEqual(18m);
+		big.PriceLevels.FirstOrDefault(l => l.Price == 100m).TotalVolume.AreEqual(10m);
+		big.PriceLevels.FirstOrDefault(l => l.Price == 101m).TotalVolume.AreEqual(8m);
+	}
+
+	[TestMethod]
+	public void Compress_UpdatesOfTheLastMinute_TheFinishedCandleHoldsItsLatestState()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		compressor.Process(Minute(0, 100, 101, 99, 100, 10)).ToArray();
+		compressor.Process(Minute(4, 100, 102, 100, 101, 5)).ToArray();
+		compressor.Process(Minute(4, 100, 104, 98, 103, 12)).ToArray();
+
+		var finished = compressor.Process(Minute(5, 103, 103, 103, 103, 1)).Cast<TimeFrameCandleMessage>().Single(c => c.State == CandleStates.Finished);
+
+		finished.TotalVolume.AreEqual(22m);
+		finished.HighPrice.AreEqual(104m);
+		finished.LowPrice.AreEqual(98m);
+		finished.ClosePrice.AreEqual(103m);
+	}
+
+	[TestMethod]
+	public void Compress_AnEarlierMinuteSentAgain_IsNotCountedTwice()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		compressor.Process(Minute(0, 100, 100, 100, 100, 10)).ToArray();
+		compressor.Process(Minute(1, 101, 101, 101, 101, 5)).ToArray();
+		var big = compressor.Process(Minute(0, 100, 100, 100, 100, 10)).Cast<TimeFrameCandleMessage>().Last();
+
+		big.TotalVolume.AreEqual(15m);
+	}
+
+	// A minute of a big candle that is finished already changes neither that candle nor the one being built.
+	[TestMethod]
+	public void Compress_AMinuteOfAFinishedCandleSentAgain_ChangesNothing()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		compressor.Process(Minute(3, 100, 100, 100, 100, 10)).ToArray();
+		compressor.Process(Minute(5, 101, 101, 101, 101, 5)).ToArray();
+		compressor.Process(Minute(3, 100, 100, 100, 100, 10)).ToArray().Length.AssertEqual(0);
+		var big = compressor.Process(Minute(5, 101, 102, 101, 102, 8)).Cast<TimeFrameCandleMessage>().Last();
+
+		big.OpenTime.AssertEqual(new DateTime(2020, 1, 1, 0, 5, 0).UtcKind());
+		big.TotalVolume.AreEqual(8m);
+	}
+
+	[TestMethod]
+	public void Compress_TheTradesOfACandle_AreThoseOfItsMinutes()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		var first = Minute(0, 100, 101, 99, 100, 10);
+		first.TotalTicks = 30;
+		var second = Minute(1, 100, 102, 100, 101, 5);
+		second.TotalTicks = 20;
+
+		compressor.Process(first).ToArray();
+		var big = compressor.Process(second).Cast<TimeFrameCandleMessage>().Last();
+
+		big.TotalTicks.AreEqual(50);
+	}
+
+	[TestMethod]
+	public void Compress_TheBuyAndSellVolumeOfACandle_AreThoseOfItsMinutes()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		var first = Minute(0, 100, 101, 99, 100, 10);
+		first.BuyVolume = 6;
+		first.SellVolume = 4;
+		var second = Minute(1, 100, 102, 100, 101, 5);
+		second.BuyVolume = 1;
+		second.SellVolume = 4;
+
+		compressor.Process(first).ToArray();
+		var big = compressor.Process(second).Cast<TimeFrameCandleMessage>().Last();
+
+		big.BuyVolume.AreEqual(7m);
+		big.SellVolume.AreEqual(8m);
+	}
+
+	[TestMethod]
+	public void Compress_TheOpenInterestOfACandle_IsThatOfItsLastMinute()
+	{
+		var compressor = CreateMinuteCompressor(5);
+
+		var first = Minute(0, 100, 101, 99, 100, 10);
+		first.OpenInterest = 1000;
+		var second = Minute(1, 100, 102, 100, 101, 5);
+		second.OpenInterest = 1100;
+
+		compressor.Process(first).ToArray();
+		var big = compressor.Process(second).Cast<TimeFrameCandleMessage>().Last();
+
+		big.OpenInterest.AreEqual(1100m);
+	}
+
 	[TestMethod]
 	public void VolumeProfile_CreatesAndUpdatesLevel()
 	{
@@ -618,7 +914,9 @@ public class CandleTests
 
 		builder.PoC.Price.AreEqual(100m);
 		builder.High.Price.AreEqual(101m);
-		builder.Low.Price.AreEqual(99m);
+		// Canonical Value Area lower bound is the PoC (100) itself: the below side (99) was
+		// never absorbed into the accumulated volume, so it must not become the VA boundary.
+		builder.Low.Price.AreEqual(100m);
 	}
 
 	[TestMethod]
@@ -661,7 +959,7 @@ public class CandleTests
 		(builder.Low.Price < builder.PoC.Price || builder.Low.Price == builder.PoC.Price).AssertTrue();
 
 		builder.Update(15m, 2m, Sides.Buy);
-		builder.PriceLevels.Any(l => l.Price == 15m).AssertTrue();
+		builder.PriceLevels.Count(l => l.Price == 15m).AssertEqual(1);
 		var lvl15 = builder.PriceLevels.First(l => l.Price == 15m);
 		lvl15.BuyVolume.AreEqual(2m);
 		lvl15.TotalVolume.AreEqual(2m);
@@ -679,8 +977,13 @@ public class CandleTests
 
 		builder.VolumePercent = 90;
 		builder.Calculate();
-		builder.High.AssertEqual(default);
-		builder.Low.AssertEqual(default);
+		// Total Buy+Sell volume = 24, threshold = round(24 * 0.9) = 22, currVolume starts at PoC(12)=11.
+		// Below side has one combined node (10, vol 7): 11+7=18 <= 22. After the below side is
+		// exhausted the accumulation must continue on the above side: (14, vol 4) -> 18+4=22 (<= 22,
+		// absorbed), then (15, vol 2) -> 22+2=24 > 22 triggers. The Value Area therefore exists with
+		// High at price 15 and Low at the lowest absorbed below node, price 10.
+		builder.High.Price.AreEqual(15m);
+		builder.Low.Price.AreEqual(10m);
 	}
 
 	[TestMethod]
@@ -707,8 +1010,10 @@ public class CandleTests
 		builder.VolumePercent = 100m;
 		builder.Calculate();
 
-		builder.High.AssertEqual(default);
-		builder.Low.AssertEqual(default);
+		// A 100% Value Area covers the whole profile range: every level is absorbed, so the
+		// bounds must be the extreme prices (High = max level price 14, Low = min level price 10).
+		builder.High.Price.AreEqual(14m);
+		builder.Low.Price.AreEqual(10m);
 	}
 
 	[TestMethod]
@@ -1130,4 +1435,1518 @@ public class CandleTests
 		bounds.Min.AssertEqual(new DateTime(2024, 4, 1).ApplyTimeZone(board.TimeZone).UtcDateTime);
 		bounds.Max.AssertEqual(new DateTime(2024, 4, 30).EndOfDay().ApplyTimeZone(board.TimeZone).UtcDateTime);
 	}
+
+	private static async IAsyncEnumerable<T> ToAsyncEnumerable<T>(IEnumerable<T> source)
+	{
+		foreach (var item in source)
+		{
+			await Task.Yield();
+			yield return item;
+		}
+	}
+
+	[TestMethod]
+	public async Task ToCandles_FromTicks_SyncVsAsync()
+	{
+		var token = CancellationToken;
+		var security = Helper.CreateSecurity();
+		var secId = security.ToSecurityId();
+
+		var trades = new[]
+		{
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 100,
+				TradeVolume = 10,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 10, 0, 0, 0).UtcKind()
+			},
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 101,
+				TradeVolume = 15,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 10, 0, 30, 0).UtcKind()
+			},
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 99,
+				TradeVolume = 20,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 10, 1, 0, 0).UtcKind()
+			},
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 102,
+				TradeVolume = 25,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 10, 1, 30, 0).UtcKind()
+			}
+		};
+
+		var sub = new Subscription(TimeSpan.FromMinutes(1).TimeFrame(), security);
+		var mdMsg = sub.MarketData;
+		mdMsg.IsFinishedOnly = false;
+
+		var syncResult = trades.ToCandles(mdMsg).ToArray();
+		var asyncResult = await ToAsyncEnumerable(trades).ToCandles(mdMsg).ToArrayAsync(token);
+
+		syncResult.Length.AssertEqual(asyncResult.Length);
+		for (var i = 0; i < syncResult.Length; i++)
+		{
+			syncResult[i].SecurityId.AssertEqual(asyncResult[i].SecurityId);
+			syncResult[i].OpenTime.AssertEqual(asyncResult[i].OpenTime);
+			syncResult[i].CloseTime.AssertEqual(asyncResult[i].CloseTime);
+			syncResult[i].OpenPrice.AssertEqual(asyncResult[i].OpenPrice);
+			syncResult[i].HighPrice.AssertEqual(asyncResult[i].HighPrice);
+			syncResult[i].LowPrice.AssertEqual(asyncResult[i].LowPrice);
+			syncResult[i].ClosePrice.AssertEqual(asyncResult[i].ClosePrice);
+			syncResult[i].TotalVolume.AssertEqual(asyncResult[i].TotalVolume);
+			syncResult[i].State.AssertEqual(asyncResult[i].State);
+		}
+	}
+
+	[TestMethod]
+	public async Task ToTrades_FromCandles_SyncVsAsync()
+	{
+		var token = CancellationToken;
+		var secId = Helper.CreateSecurityId();
+
+		var candles = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 5, 0).UtcKind(),
+				OpenPrice = 100m,
+				HighPrice = 105m,
+				LowPrice = 99m,
+				ClosePrice = 103m,
+				TotalVolume = 1000
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 5, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 10, 0).UtcKind(),
+				OpenPrice = 103m,
+				HighPrice = 108m,
+				LowPrice = 102m,
+				ClosePrice = 107m,
+				TotalVolume = 1500
+			}
+		};
+
+		var volumeStep = 0.01m;
+		var syncResult = candles.ToTrades(volumeStep).ToArray();
+		var asyncResult = await ToAsyncEnumerable(candles).ToTrades(volumeStep).ToArrayAsync(token);
+
+		syncResult.Length.AssertEqual(asyncResult.Length);
+		for (var i = 0; i < syncResult.Length; i++)
+		{
+			syncResult[i].SecurityId.AssertEqual(asyncResult[i].SecurityId);
+			syncResult[i].ServerTime.AssertEqual(asyncResult[i].ServerTime);
+			syncResult[i].TradePrice.AssertEqual(asyncResult[i].TradePrice);
+			syncResult[i].TradeVolume.AssertEqual(asyncResult[i].TradeVolume);
+		}
+	}
+
+	[TestMethod]
+	public async Task Compress_SyncVsAsync()
+	{
+		var token = CancellationToken;
+		var candleBuilderProvider = new CandleBuilderProvider(new InMemoryExchangeInfoProvider());
+		var tf1 = TimeSpan.FromMinutes(1);
+		var tf5 = TimeSpan.FromMinutes(5);
+
+		var security = Helper.CreateSecurity(100);
+		var secId = security.ToSecurityId();
+
+		var candles1 = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				OpenPrice = 100m,
+				HighPrice = 102m,
+				LowPrice = 99m,
+				ClosePrice = 101m,
+				TotalVolume = 100,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 2, 0).UtcKind(),
+				OpenPrice = 101m,
+				HighPrice = 103m,
+				LowPrice = 100m,
+				ClosePrice = 102m,
+				TotalVolume = 150,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 2, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 3, 0).UtcKind(),
+				OpenPrice = 102m,
+				HighPrice = 104m,
+				LowPrice = 101m,
+				ClosePrice = 103m,
+				TotalVolume = 200,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 3, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 4, 0).UtcKind(),
+				OpenPrice = 103m,
+				HighPrice = 105m,
+				LowPrice = 102m,
+				ClosePrice = 104m,
+				TotalVolume = 250,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 4, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 5, 0).UtcKind(),
+				OpenPrice = 104m,
+				HighPrice = 106m,
+				LowPrice = 103m,
+				ClosePrice = 105m,
+				TotalVolume = 300,
+				State = CandleStates.Finished
+			}
+		};
+
+		var mdMsg5 = new MarketDataMessage
+		{
+			SecurityId = secId,
+			DataType2 = tf5.TimeFrame(),
+			IsFinishedOnly = false
+		};
+
+		var compressor1 = new BiggerTimeFrameCandleCompressor(mdMsg5, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), tf1.TimeFrame());
+		var compressor2 = new BiggerTimeFrameCandleCompressor(mdMsg5, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), tf1.TimeFrame());
+
+		var syncResult = candles1.Cast<CandleMessage>().Compress(compressor1, includeLastCandle: true).ToArray();
+		var asyncResult = await ToAsyncEnumerable(candles1.Cast<CandleMessage>()).Compress(compressor2, includeLastCandle: true).ToArrayAsync(token);
+
+		syncResult.Length.AssertEqual(asyncResult.Length);
+		for (var i = 0; i < syncResult.Length; i++)
+		{
+			syncResult[i].SecurityId.AssertEqual(asyncResult[i].SecurityId);
+			syncResult[i].OpenTime.AssertEqual(asyncResult[i].OpenTime);
+			syncResult[i].OpenPrice.AssertEqual(asyncResult[i].OpenPrice);
+			syncResult[i].HighPrice.AssertEqual(asyncResult[i].HighPrice);
+			syncResult[i].LowPrice.AssertEqual(asyncResult[i].LowPrice);
+			syncResult[i].ClosePrice.AssertEqual(asyncResult[i].ClosePrice);
+			syncResult[i].TotalVolume.AssertEqual(asyncResult[i].TotalVolume);
+			syncResult[i].State.AssertEqual(asyncResult[i].State);
+		}
+	}
+
+	[TestMethod]
+	public async Task ToCandles_FromTicks_Async()
+	{
+		var token = CancellationToken;
+		var security = Helper.CreateSecurity();
+		var secId = security.ToSecurityId();
+
+		var trades = new[]
+		{
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 11,
+				TradeVolume = 11,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 100).UtcKind()
+			},
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 12,
+				TradeVolume = 12,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 200).UtcKind()
+			},
+			new ExecutionMessage
+			{
+				DataTypeEx = DataType.Ticks,
+				TradePrice = 13,
+				TradeVolume = 13,
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 300).UtcKind()
+			}
+		};
+
+		var sub = new Subscription(TimeSpan.FromMilliseconds(100).TimeFrame(), security);
+		var mdMsg = sub.MarketData;
+		mdMsg.IsFinishedOnly = false;
+
+		var candles = await ToAsyncEnumerable(trades).ToCandles(mdMsg).ToArrayAsync(token);
+
+		candles.Length.AssertEqual(3);
+
+		var iter = 1;
+		foreach (var candle in candles)
+		{
+			candle.TotalVolume.AssertEqual(10 + iter);
+			candle.OpenTime.AssertEqual(trades[iter - 1].ServerTime);
+			candle.State.AssertEqual(iter == 3 ? CandleStates.Active : CandleStates.Finished);
+			iter++;
+		}
+	}
+
+	[TestMethod]
+	public async Task ToCandles_FromQuotes_Async()
+	{
+		var token = CancellationToken;
+		var security = Helper.CreateSecurity();
+		var secId = security.ToSecurityId();
+
+		var quotes = new[]
+		{
+			new QuoteChangeMessage
+			{
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 100).UtcKind(),
+				Bids = [new QuoteChange(100m, 10)],
+				Asks = [new QuoteChange(101m, 10)]
+			},
+			new QuoteChangeMessage
+			{
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 200).UtcKind(),
+				Bids = [new QuoteChange(100.5m, 15)],
+				Asks = [new QuoteChange(101.5m, 15)]
+			},
+			new QuoteChangeMessage
+			{
+				SecurityId = secId,
+				ServerTime = new DateTime(2000, 1, 1, 1, 1, 1, 300).UtcKind(),
+				Bids = [new QuoteChange(101m, 20)],
+				Asks = [new QuoteChange(102m, 20)]
+			}
+		};
+
+		var sub = new Subscription(TimeSpan.FromMilliseconds(100).TimeFrame(), security);
+		var mdMsg = sub.MarketData;
+		mdMsg.IsFinishedOnly = false;
+
+		var candles = await ToAsyncEnumerable(quotes).ToCandles(mdMsg, Level1Fields.SpreadMiddle).ToArrayAsync(token);
+
+		candles.Length.AssertEqual(3);
+		// SpreadMiddle for first quote: (100 + 101) / 2 = 100.5
+		candles[0].OpenPrice.AssertEqual(100.5m);
+	}
+
+	[TestMethod]
+	public async Task ToTrades_FromCandles_Async()
+	{
+		var token = CancellationToken;
+		var secId = Helper.CreateSecurityId();
+
+		var candles = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 5, 0).UtcKind(),
+				OpenPrice = 100m,
+				HighPrice = 105m,
+				LowPrice = 99m,
+				ClosePrice = 103m,
+				TotalVolume = 1000
+			}
+		};
+
+		var volumeStep = 0.01m;
+		var ticks = await ToAsyncEnumerable(candles).ToTrades(volumeStep).ToArrayAsync(token);
+
+		// Each candle generates up to 4 ticks (OHLC)
+		ticks.Length.AssertEqual(4);
+		ticks[0].TradePrice.AssertEqual(100m); // Open
+		ticks[1].TradePrice.AssertEqual(105m); // High
+		ticks[2].TradePrice.AssertEqual(99m);  // Low
+		ticks[3].TradePrice.AssertEqual(103m); // Close
+	}
+
+	[TestMethod]
+	public async Task Compress_Async()
+	{
+		var token = CancellationToken;
+		var candleBuilderProvider = new CandleBuilderProvider(new InMemoryExchangeInfoProvider());
+		var tf1 = TimeSpan.FromMinutes(1);
+		var tf5 = TimeSpan.FromMinutes(5);
+
+		var security = Helper.CreateSecurity(100);
+		var secId = security.ToSecurityId();
+
+		var candles1 = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				OpenPrice = 100m,
+				HighPrice = 102m,
+				LowPrice = 99m,
+				ClosePrice = 101m,
+				TotalVolume = 100,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 2, 0).UtcKind(),
+				OpenPrice = 101m,
+				HighPrice = 103m,
+				LowPrice = 100m,
+				ClosePrice = 102m,
+				TotalVolume = 150,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 2, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 3, 0).UtcKind(),
+				OpenPrice = 102m,
+				HighPrice = 104m,
+				LowPrice = 101m,
+				ClosePrice = 103m,
+				TotalVolume = 200,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 3, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 4, 0).UtcKind(),
+				OpenPrice = 103m,
+				HighPrice = 105m,
+				LowPrice = 102m,
+				ClosePrice = 104m,
+				TotalVolume = 250,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 4, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 5, 0).UtcKind(),
+				OpenPrice = 104m,
+				HighPrice = 106m,
+				LowPrice = 103m,
+				ClosePrice = 105m,
+				TotalVolume = 300,
+				State = CandleStates.Finished
+			}
+		};
+
+		var mdMsg5 = new MarketDataMessage
+		{
+			SecurityId = secId,
+			DataType2 = tf5.TimeFrame(),
+			IsFinishedOnly = false
+		};
+
+		var compressor = new BiggerTimeFrameCandleCompressor(mdMsg5, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), tf1.TimeFrame());
+
+		var candles5 = await ToAsyncEnumerable(candles1.Cast<CandleMessage>()).Compress(compressor, includeLastCandle: true).ToArrayAsync(token);
+
+		candles5.Length.AssertEqual(1);
+		var c5 = candles5[0];
+		c5.OpenPrice.AssertEqual(100m);
+		c5.HighPrice.AssertEqual(106m);
+		c5.LowPrice.AssertEqual(99m);
+		c5.ClosePrice.AssertEqual(105m);
+		c5.TotalVolume.AssertEqual(1000m);
+	}
+
+	[TestMethod]
+	public async Task ToCandles_FromTicks_Empty_Async()
+	{
+		var token = CancellationToken;
+		var security = Helper.CreateSecurity();
+		var trades = Array.Empty<ExecutionMessage>();
+
+		var sub = new Subscription(TimeSpan.FromMinutes(1).TimeFrame(), security);
+		var mdMsg = sub.MarketData;
+
+		var candles = await ToAsyncEnumerable(trades).ToCandles(mdMsg).ToArrayAsync(token);
+
+		candles.Length.AssertEqual(0);
+	}
+
+	[TestMethod]
+	public async Task ToTrades_FromCandles_Empty_Async()
+	{
+		var token = CancellationToken;
+		var candles = Array.Empty<TimeFrameCandleMessage>();
+
+		var ticks = await ToAsyncEnumerable(candles).ToTrades(0.01m).ToArrayAsync(token);
+
+		ticks.Length.AssertEqual(0);
+	}
+
+	[TestMethod]
+	public async Task Compress_Empty_Async()
+	{
+		var token = CancellationToken;
+		var candleBuilderProvider = new CandleBuilderProvider(new InMemoryExchangeInfoProvider());
+		var secId = Helper.CreateSecurityId();
+
+		var mdMsg = new MarketDataMessage
+		{
+			SecurityId = secId,
+			DataType2 = TimeSpan.FromMinutes(5).TimeFrame()
+		};
+
+		var compressor = new BiggerTimeFrameCandleCompressor(mdMsg, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), TimeSpan.FromMinutes(1).TimeFrame());
+
+		var candles = await ToAsyncEnumerable(Array.Empty<CandleMessage>()).Compress(compressor, includeLastCandle: false).ToArrayAsync(token);
+
+		candles.Length.AssertEqual(0);
+	}
+
+	[TestMethod]
+	public async Task Compress_IncludeLastCandle_False_Async()
+	{
+		var token = CancellationToken;
+		var candleBuilderProvider = new CandleBuilderProvider(new InMemoryExchangeInfoProvider());
+		var tf1 = TimeSpan.FromMinutes(1);
+		var tf5 = TimeSpan.FromMinutes(5);
+
+		var security = Helper.CreateSecurity(100);
+		var secId = security.ToSecurityId();
+
+		// Only 2 candles - not enough for complete 5-min candle
+		var candles1 = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				OpenPrice = 100m,
+				HighPrice = 102m,
+				LowPrice = 99m,
+				ClosePrice = 101m,
+				TotalVolume = 100,
+				State = CandleStates.Finished
+			},
+			new TimeFrameCandleMessage
+			{
+				SecurityId = secId,
+				OpenTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind(),
+				CloseTime = new DateTime(2024, 1, 15, 10, 2, 0).UtcKind(),
+				OpenPrice = 101m,
+				HighPrice = 103m,
+				LowPrice = 100m,
+				ClosePrice = 102m,
+				TotalVolume = 150,
+				State = CandleStates.Finished
+			}
+		};
+
+		var mdMsg5 = new MarketDataMessage
+		{
+			SecurityId = secId,
+			DataType2 = tf5.TimeFrame(),
+			IsFinishedOnly = false
+		};
+
+		var compressor = new BiggerTimeFrameCandleCompressor(mdMsg5, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), tf1.TimeFrame());
+
+		// includeLastCandle = false - should not include incomplete candle
+		var candles5 = await ToAsyncEnumerable(candles1.Cast<CandleMessage>()).Compress(compressor, includeLastCandle: false).ToArrayAsync(token);
+
+		candles5.Length.AssertEqual(0);
+	}
+
+	[TestMethod]
+	public Task ToCandles_FromTicks_Null_Async()
+	{
+		var token = CancellationToken;
+		var security = Helper.CreateSecurity();
+		var sub = new Subscription(TimeSpan.FromMinutes(1).TimeFrame(), security);
+
+		return ThrowsExactlyAsync<ArgumentNullException>(async () =>
+		{
+			IAsyncEnumerable<ExecutionMessage> trades = null;
+			await trades.ToCandles(sub.MarketData).ToArrayAsync(token);
+		});
+	}
+
+	[TestMethod]
+	public Task ToTrades_FromCandles_Null_Async()
+	{
+		var token = CancellationToken;
+		return ThrowsExactlyAsync<ArgumentNullException>(async () =>
+		{
+			IAsyncEnumerable<TimeFrameCandleMessage> candles = null;
+			await candles.ToTrades(0.01m).ToArrayAsync(token);
+		});
+	}
+
+	[TestMethod]
+	public Task Compress_Null_Async()
+	{
+		var token = CancellationToken;
+		var candleBuilderProvider = new CandleBuilderProvider(new InMemoryExchangeInfoProvider());
+		var secId = Helper.CreateSecurityId();
+
+		var mdMsg = new MarketDataMessage
+		{
+			SecurityId = secId,
+			DataType2 = TimeSpan.FromMinutes(5).TimeFrame()
+		};
+
+		var compressor = new BiggerTimeFrameCandleCompressor(mdMsg, candleBuilderProvider.Get(typeof(TimeFrameCandleMessage)), TimeSpan.FromMinutes(1).TimeFrame());
+
+		return ThrowsExactlyAsync<ArgumentNullException>(async () =>
+		{
+			IAsyncEnumerable<CandleMessage> candles = null;
+			await candles.Compress(compressor, includeLastCandle: false).ToArrayAsync(token);
+		});
+	}
+
+	#region Candle Geometry Methods
+
+	[TestMethod]
+	public void CandleHelper_GetLength_ReturnsHighMinusLow()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			HighPrice = 110m,
+			LowPrice = 100m
+		};
+
+		var length = candle.GetLength();
+
+		length.AssertEqual(10m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetLength_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.GetLength();
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBody_ReturnsAbsDifference()
+	{
+		// Bullish candle
+		var bullish = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			ClosePrice = 110m
+		};
+		bullish.GetBody().AssertEqual(10m);
+
+		// Bearish candle
+		var bearish = new TimeFrameCandleMessage
+		{
+			OpenPrice = 110m,
+			ClosePrice = 100m
+		};
+		bearish.GetBody().AssertEqual(10m);
+
+		// Doji
+		var doji = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			ClosePrice = 100m
+		};
+		doji.GetBody().AssertEqual(0m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBody_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.GetBody();
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTopShadow_BullishCandle()
+	{
+		// Bullish candle: Close > Open, top shadow = High - Close
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 115m,
+			LowPrice = 95m,
+			ClosePrice = 110m
+		};
+
+		var topShadow = candle.GetTopShadow();
+
+		topShadow.AssertEqual(5m); // 115 - 110
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTopShadow_BearishCandle()
+	{
+		// Bearish candle: Open > Close, top shadow = High - Open
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 110m,
+			HighPrice = 115m,
+			LowPrice = 95m,
+			ClosePrice = 100m
+		};
+
+		var topShadow = candle.GetTopShadow();
+
+		topShadow.AssertEqual(5m); // 115 - 110
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTopShadow_NoShadow()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 110m // Close equals High
+		};
+
+		var topShadow = candle.GetTopShadow();
+
+		topShadow.AssertEqual(0m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTopShadow_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.GetTopShadow();
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBottomShadow_BullishCandle()
+	{
+		// Bullish candle: Close > Open, bottom shadow = Open - Low
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 115m,
+			LowPrice = 95m,
+			ClosePrice = 110m
+		};
+
+		var bottomShadow = candle.GetBottomShadow();
+
+		bottomShadow.AssertEqual(5m); // 100 - 95
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBottomShadow_BearishCandle()
+	{
+		// Bearish candle: Open > Close, bottom shadow = Close - Low
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 110m,
+			HighPrice = 115m,
+			LowPrice = 95m,
+			ClosePrice = 100m
+		};
+
+		var bottomShadow = candle.GetBottomShadow();
+
+		bottomShadow.AssertEqual(5m); // 100 - 95
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBottomShadow_NoShadow()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 100m, // Low equals Open
+			ClosePrice = 105m
+		};
+
+		var bottomShadow = candle.GetBottomShadow();
+
+		bottomShadow.AssertEqual(0m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetBottomShadow_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.GetBottomShadow();
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetMiddlePrice_ReturnsCorrectValue()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			HighPrice = 110m,
+			LowPrice = 100m
+		};
+
+		var middlePrice = candle.GetMiddlePrice(null);
+
+		middlePrice.AssertEqual(105m); // 100 + (110-100)/2
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetMiddlePrice_WithPriceStep()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			HighPrice = 110m,
+			LowPrice = 100m
+		};
+
+		// With price step 0.5, result should be rounded
+		var middlePrice = candle.GetMiddlePrice(0.5m);
+
+		middlePrice.AssertEqual(105m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetMiddlePrice_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.GetMiddlePrice(null);
+		});
+	}
+
+	#endregion
+
+	#region VolumeProfile Count Methods
+
+	[TestMethod]
+	public void CandleHelper_TotalBuyCount_ReturnsSum()
+	{
+		var builder = new VolumeProfileBuilder();
+
+		builder.Update(100m, 10m, Sides.Buy);
+		builder.Update(100m, 20m, Sides.Buy);
+		builder.Update(101m, 15m, Sides.Buy);
+
+		var count = builder.TotalBuyCount();
+
+		count.AssertEqual(3m); // 3 buy transactions
+	}
+
+	[TestMethod]
+	public void CandleHelper_TotalBuyCount_EmptyCollection_ReturnsZero()
+	{
+		var builder = new VolumeProfileBuilder();
+
+		var count = builder.TotalBuyCount();
+
+		count.AssertEqual(0m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_TotalBuyCount_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			VolumeProfileBuilder builder = null;
+			builder.TotalBuyCount();
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_TotalSellCount_ReturnsSum()
+	{
+		var builder = new VolumeProfileBuilder();
+
+		builder.Update(100m, 10m, Sides.Sell);
+		builder.Update(100m, 20m, Sides.Sell);
+		builder.Update(101m, 15m, Sides.Sell);
+
+		var count = builder.TotalSellCount();
+
+		count.AssertEqual(3m); // 3 sell transactions
+	}
+
+	[TestMethod]
+	public void CandleHelper_TotalSellCount_EmptyCollection_ReturnsZero()
+	{
+		var builder = new VolumeProfileBuilder();
+
+		var count = builder.TotalSellCount();
+
+		count.AssertEqual(0m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_TotalSellCount_Null_Throws()
+	{
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			VolumeProfileBuilder builder = null;
+			builder.TotalSellCount();
+		});
+	}
+
+	#endregion
+
+	#region MinPriceLevel / MaxPriceLevel
+
+	[TestMethod]
+	public void CandleHelper_MinPriceLevel_ReturnsLevelWithMinVolume()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			PriceLevels =
+			[
+				new CandlePriceLevel { Price = 100m, TotalVolume = 50m },
+				new CandlePriceLevel { Price = 101m, TotalVolume = 10m }, // Min
+				new CandlePriceLevel { Price = 102m, TotalVolume = 30m }
+			]
+		};
+
+		var minLevel = candle.MinPriceLevel();
+
+		minLevel.AssertNotNull();
+		minLevel.Value.Price.AssertEqual(101m);
+		minLevel.Value.TotalVolume.AssertEqual(10m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_MinPriceLevel_NullPriceLevels_ReturnsNull()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			PriceLevels = null
+		};
+
+		var minLevel = candle.MinPriceLevel();
+
+		minLevel.AssertNull();
+	}
+
+	[TestMethod]
+	public void CandleHelper_MinPriceLevel_EmptyPriceLevels_ReturnsNull()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			PriceLevels = []
+		};
+
+		var minLevel = candle.MinPriceLevel();
+
+		minLevel.AssertNull();
+	}
+
+	[TestMethod]
+	public void CandleHelper_MaxPriceLevel_ReturnsLevelWithMaxVolume()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			PriceLevels =
+			[
+				new CandlePriceLevel { Price = 100m, TotalVolume = 50m }, // Max
+				new CandlePriceLevel { Price = 101m, TotalVolume = 10m },
+				new CandlePriceLevel { Price = 102m, TotalVolume = 30m }
+			]
+		};
+
+		var maxLevel = candle.MaxPriceLevel();
+
+		maxLevel.AssertNotNull();
+		maxLevel.Value.Price.AssertEqual(100m);
+		maxLevel.Value.TotalVolume.AssertEqual(50m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_MaxPriceLevel_NullPriceLevels_ReturnsNull()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			PriceLevels = null
+		};
+
+		var maxLevel = candle.MaxPriceLevel();
+
+		maxLevel.AssertNull();
+	}
+
+	#endregion
+
+	#region FilterSmallerTimeFrames
+
+	[TestMethod]
+	public void CandleHelper_FilterSmallerTimeFrames_ReturnsMultiples()
+	{
+		var timeFrames = new[]
+		{
+			TimeSpan.FromMinutes(1),
+			TimeSpan.FromMinutes(2),
+			TimeSpan.FromMinutes(3),
+			TimeSpan.FromMinutes(5),
+			TimeSpan.FromMinutes(10),
+			TimeSpan.FromMinutes(15),
+			TimeSpan.FromMinutes(30)
+		};
+
+		var original = TimeSpan.FromMinutes(30);
+
+		var filtered = timeFrames.FilterSmallerTimeFrames(original).ToArray();
+
+		// 30 is divisible by 1, 2, 3, 5, 6, 10, 15
+		// From our list: 1, 2, 3, 5, 10, 15
+		filtered.Length.AssertEqual(6);
+		filtered.Count(t => t == TimeSpan.FromMinutes(1)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(2)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(3)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(5)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(10)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(15)).AssertEqual(1);
+	}
+
+	[TestMethod]
+	public void CandleHelper_FilterSmallerTimeFrames_ExcludesNonMultiples()
+	{
+		var timeFrames = new[]
+		{
+			TimeSpan.FromMinutes(1),
+			TimeSpan.FromMinutes(7),
+			TimeSpan.FromMinutes(11),
+			TimeSpan.FromMinutes(13)
+		};
+
+		var original = TimeSpan.FromMinutes(30);
+
+		var filtered = timeFrames.FilterSmallerTimeFrames(original).ToArray();
+
+		// Only 1 is a divisor of 30
+		filtered.Length.AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(1)).AssertEqual(1);
+		filtered.Count(t => t == TimeSpan.FromMinutes(7)).AssertEqual(0);
+		filtered.Count(t => t == TimeSpan.FromMinutes(11)).AssertEqual(0);
+		filtered.Count(t => t == TimeSpan.FromMinutes(13)).AssertEqual(0);
+	}
+
+	#endregion
+
+	#region IsSame
+
+	[TestMethod]
+	public void CandleHelper_IsSame_SameOpenTime_ReturnsTrue()
+	{
+		var openTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind();
+
+		var candle1 = new TimeFrameCandleMessage { OpenTime = openTime };
+		var candle2 = new TimeFrameCandleMessage { OpenTime = openTime };
+
+		candle1.IsSame(candle2).AssertTrue();
+	}
+
+	[TestMethod]
+	public void CandleHelper_IsSame_DifferentOpenTime_ReturnsFalse()
+	{
+		var candle1 = new TimeFrameCandleMessage { OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind() };
+		var candle2 = new TimeFrameCandleMessage { OpenTime = new DateTime(2024, 1, 15, 10, 1, 0).UtcKind() };
+
+		candle1.IsSame(candle2).AssertFalse();
+	}
+
+	[TestMethod]
+	public void CandleHelper_IsSame_NullFirst_ReturnsFalse()
+	{
+		TimeFrameCandleMessage candle1 = null;
+		var candle2 = new TimeFrameCandleMessage { OpenTime = DateTime.UtcNow };
+
+		candle1.IsSame(candle2).AssertFalse();
+	}
+
+	[TestMethod]
+	public void CandleHelper_IsSame_NullSecond_ReturnsFalse()
+	{
+		var candle1 = new TimeFrameCandleMessage { OpenTime = DateTime.UtcNow };
+		TimeFrameCandleMessage candle2 = null;
+
+		candle1.IsSame(candle2).AssertFalse();
+	}
+
+	[TestMethod]
+	public void CandleHelper_IsSame_BothNull_ReturnsFalse()
+	{
+		TimeFrameCandleMessage candle1 = null;
+		TimeFrameCandleMessage candle2 = null;
+
+		candle1.IsSame(candle2).AssertFalse();
+	}
+
+	#endregion
+
+	#region GetValueArea
+
+	[TestMethod]
+	public void CandleHelper_GetValueArea_BuildsFromCandlePriceLevels()
+	{
+		var candles = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				PriceLevels =
+				[
+					new CandlePriceLevel { Price = 100m, BuyVolume = 10m, SellVolume = 5m },
+					new CandlePriceLevel { Price = 101m, BuyVolume = 20m, SellVolume = 10m }
+				]
+			},
+			new TimeFrameCandleMessage
+			{
+				PriceLevels =
+				[
+					new CandlePriceLevel { Price = 100m, BuyVolume = 15m, SellVolume = 5m },
+					new CandlePriceLevel { Price = 102m, BuyVolume = 30m, SellVolume = 20m }
+				]
+			}
+		};
+
+		var area = candles.GetValueArea();
+
+		area.AssertNotNull();
+		area.PriceLevels.Count().AssertEqual(3);
+
+		// Should have 3 unique price levels: 100, 101, 102
+		var prices = area.PriceLevels.Select(l => l.Price).OrderBy(p => p).ToArray();
+		prices.Length.AssertEqual(3);
+		prices[0].AssertEqual(100m);
+		prices[1].AssertEqual(101m);
+		prices[2].AssertEqual(102m);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetValueArea_SkipsCandlesWithNullPriceLevels()
+	{
+		var candles = new[]
+		{
+			new TimeFrameCandleMessage
+			{
+				PriceLevels =
+				[
+					new CandlePriceLevel { Price = 100m, BuyVolume = 10m, SellVolume = 5m }
+				]
+			},
+			new TimeFrameCandleMessage
+			{
+				PriceLevels = null // Should be skipped
+			}
+		};
+
+		var area = candles.GetValueArea();
+
+		area.AssertNotNull();
+		area.PriceLevels.Count().AssertEqual(1);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetValueArea_EmptyCandles_ReturnsEmptyArea()
+	{
+		var candles = Array.Empty<TimeFrameCandleMessage>();
+
+		var area = candles.GetValueArea();
+
+		area.AssertNotNull();
+		area.PriceLevels.Count().AssertEqual(0);
+	}
+
+	#endregion
+
+	#region ToTickMessage
+
+	[TestMethod]
+	public void CandleHelper_ToTickMessage_ConvertsCorrectly()
+	{
+		var tick = ((Sides?)Sides.Buy, 100m, 50m, new DateTime(2024, 1, 15, 10, 0, 0).UtcKind());
+		var secId = Helper.CreateSecurityId();
+		var localTime = new DateTime(2024, 1, 15, 10, 0, 1).UtcKind();
+
+		var execMsg = tick.ToTickMessage(secId, localTime);
+
+		execMsg.SecurityId.AssertEqual(secId);
+		execMsg.LocalTime.AssertEqual(localTime);
+		execMsg.ServerTime.AssertEqual(tick.Item4);
+		execMsg.TradePrice.AssertEqual(100m);
+		execMsg.TradeVolume.AssertEqual(50m);
+		execMsg.OriginSide.AssertEqual(Sides.Buy);
+		execMsg.DataTypeEx.AssertEqual(DataType.Ticks);
+	}
+
+	[TestMethod]
+	public void CandleHelper_ToTickMessage_NullSide()
+	{
+		var tick = ((Sides?)null, 100m, 50m, new DateTime(2024, 1, 15, 10, 0, 0).UtcKind());
+		var secId = Helper.CreateSecurityId();
+		var localTime = DateTime.UtcNow;
+
+		var execMsg = tick.ToTickMessage(secId, localTime);
+
+		execMsg.OriginSide.AssertNull();
+	}
+
+	#endregion
+
+	#region ConvertToTrades
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_NormalCandle()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 105m,
+			TotalVolume = 100m,
+			OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind()
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+		candle.ConvertToTrades(0.01m, 2, ticks);
+
+		// Should have 4 ticks for normal candle
+		ticks[0].price.AssertEqual(100m); // Open
+		ticks[1].price.AssertEqual(110m); // High
+		ticks[2].price.AssertEqual(95m);  // Low
+		ticks[3].price.AssertEqual(105m); // Close
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_SinglePriceCandle()
+	{
+		// Candle where all prices are the same
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 100m,
+			LowPrice = 100m,
+			ClosePrice = 100m,
+			TotalVolume = 50m,
+			OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind()
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+		candle.ConvertToTrades(0.01m, 2, ticks);
+
+		// Should have 1 tick only
+		ticks[0].price.AssertEqual(100m);
+		ticks[0].volume.AssertEqual(50m);
+		ticks[1].AssertEqual(default);
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_Volume1()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 105m,
+			TotalVolume = 1m,
+			OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind()
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+		candle.ConvertToTrades(0.01m, 2, ticks);
+
+		// Should have 1 tick only for volume=1
+		ticks[0].volume.AssertEqual(1m);
+		ticks[1].AssertEqual(default);
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_Volume2()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 105m,
+			TotalVolume = 2m,
+			OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind()
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+		candle.ConvertToTrades(0.01m, 2, ticks);
+
+		// Should have 2 ticks for volume=2
+		ticks[0].price.AssertEqual(110m); // High
+		ticks[0].volume.AssertEqual(1m);
+		ticks[1].price.AssertEqual(95m);  // Low
+		ticks[1].volume.AssertEqual(1m);
+		ticks[2].AssertEqual(default);
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_Volume3()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 105m,
+			TotalVolume = 3m,
+			OpenTime = new DateTime(2024, 1, 15, 10, 0, 0).UtcKind()
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+		candle.ConvertToTrades(0.01m, 2, ticks);
+
+		// Should have 3 ticks for volume=3
+		ticks[0].price.AssertEqual(100m); // Open
+		ticks[1].price.AssertEqual(110m); // High
+		ticks[2].price.AssertEqual(95m);  // Low
+		ticks[3].AssertEqual(default);
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_InvalidArraySize_Throws()
+	{
+		var candle = new TimeFrameCandleMessage
+		{
+			OpenPrice = 100m,
+			HighPrice = 110m,
+			LowPrice = 95m,
+			ClosePrice = 105m,
+			TotalVolume = 100m
+		};
+
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[3]; // Wrong size
+
+		ThrowsExactly<ArgumentOutOfRangeException>(() =>
+		{
+			candle.ConvertToTrades(0.01m, 2, ticks);
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_ConvertToTrades_Null_Throws()
+	{
+		var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			ICandleMessage candle = null;
+			candle.ConvertToTrades(0.01m, 2, ticks);
+		});
+	}
+
+	#endregion
+
+	#region BoardMessage overloads
+
+	[TestMethod]
+	public void CandleHelper_GetCandleBounds_BoardMessage()
+	{
+		var board = new BoardMessage
+		{
+			TimeZone = TimeZoneInfo.Utc,
+			WorkingTime = ExchangeBoard.Forts.WorkingTime
+		};
+
+		var currentTime = new DateTime(2024, 1, 15, 14, 30, 0).UtcKind();
+		var tf = TimeSpan.FromMinutes(5);
+
+		var bounds = tf.GetCandleBounds(currentTime, board);
+
+		bounds.Min.AssertEqual(new DateTime(2024, 1, 15, 14, 30, 0).UtcKind());
+		bounds.Max.AssertEqual(new DateTime(2024, 1, 15, 14, 35, 0).UtcKind());
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetCandleBounds_BoardMessage_Null_Throws()
+	{
+		var tf = TimeSpan.FromMinutes(5);
+		var currentTime = DateTime.UtcNow;
+
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			tf.GetCandleBounds(currentTime, (BoardMessage)null);
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTimeFrameCount_BoardMessage()
+	{
+		var board = new BoardMessage
+		{
+			TimeZone = TimeZoneInfo.Utc,
+			WorkingTime = ExchangeBoard.Forts.WorkingTime
+		};
+
+		var range = new Range<DateTime>(
+			new DateTime(2024, 1, 15, 10, 0, 0).UtcKind(),
+			new DateTime(2024, 1, 15, 11, 0, 0).UtcKind()
+		);
+
+		var tf = TimeSpan.FromMinutes(5);
+
+		var count = range.GetTimeFrameCount(tf, board);
+
+		// Should have 12 5-minute candles in 1 hour
+		count.AssertEqual(12);
+	}
+
+	[TestMethod]
+	public void CandleHelper_GetTimeFrameCount_BoardMessage_Null_Throws()
+	{
+		var range = new Range<DateTime>(DateTime.UtcNow, DateTime.UtcNow.AddHours(1));
+		var tf = TimeSpan.FromMinutes(5);
+
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			range.GetTimeFrameCount(tf, (BoardMessage)null);
+		});
+	}
+
+	#endregion
+
+	#region VolumeProfile Update with Transform
+
+	[TestMethod]
+	public void CandleHelper_VolumeProfileUpdate_WithTransform()
+	{
+		var builder = new VolumeProfileBuilder();
+		var transform = new TickCandleBuilderValueTransform();
+
+		var tick = new ExecutionMessage
+		{
+			DataTypeEx = DataType.Ticks,
+			TradePrice = 100m,
+			TradeVolume = 50m,
+			OriginSide = Sides.Buy,
+			ServerTime = DateTime.UtcNow
+		};
+
+		transform.Process(tick);
+
+		builder.Update(transform);
+
+		var level = builder.PriceLevels.Single();
+		level.Price.AssertEqual(100m);
+		level.BuyVolume.AssertEqual(50m);
+		level.BuyCount.AssertEqual(1);
+	}
+
+	[TestMethod]
+	public void CandleHelper_VolumeProfileUpdate_WithTransform_Null_Throws()
+	{
+		var builder = new VolumeProfileBuilder();
+
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			builder.Update((ICandleBuilderValueTransform)null);
+		});
+	}
+
+	[TestMethod]
+	public void CandleHelper_VolumeProfileUpdate_NullBuilder_Throws()
+	{
+		var transform = new TickCandleBuilderValueTransform();
+
+		ThrowsExactly<ArgumentNullException>(() =>
+		{
+			VolumeProfileBuilder builder = null;
+			builder.Update(transform);
+		});
+	}
+
+	#endregion
+
+	#region CandleSeries persistence
+
+#pragma warning disable CS0618 // Type or member is obsolete
+
+	private async Task<CandleSeries> RoundTripAsync(CandleSeries series)
+	{
+		var restored = new CandleSeries();
+		await restored.LoadAsync(await series.SaveAsync(CancellationToken), CancellationToken);
+		return restored;
+	}
+
+	[TestMethod]
+	public async Task CandleSeries_TimeFrameArg_SurvivesSaveLoad()
+	{
+		// The arg has to come back as the value it went in as, not as its text: consumers read it as
+		// a TimeSpan. Saved text is "00-05-00" (the ':' is not usable in a folder name), parsed back
+		// to 5 minutes.
+		var series = new CandleSeries { CandleType = typeof(TimeFrameCandleMessage), Arg = TimeSpan.FromMinutes(5) };
+
+		var restored = await RoundTripAsync(series);
+
+		restored.CandleType.AssertEqual(typeof(TimeFrameCandleMessage));
+		restored.Arg.AssertEqual(TimeSpan.FromMinutes(5));
+	}
+
+	[TestMethod]
+	public async Task CandleSeries_LegacyTimeFrameArg_SurvivesSaveLoad()
+	{
+		var security = Helper.CreateSecurity();
+		var series = new CandleSeries(typeof(TimeFrameCandle), security, TimeSpan.FromMinutes(5));
+
+		var restored = await RoundTripAsync(series);
+
+		restored.CandleType.AssertEqual(typeof(TimeFrameCandle));
+		restored.Arg.AssertEqual(TimeSpan.FromMinutes(5));
+	}
+
+	[TestMethod]
+	public async Task CandleSeries_TickArg_SurvivesSaveLoad()
+	{
+		// A series the class itself accepted must be persistable. Tick candles are counted in trades,
+		// so the arg is the int 100 and it must return as the int 100 - the type of the arg is picked
+		// by the candle type of the series, not fixed to the time-frame one.
+		var series = new CandleSeries { CandleType = typeof(TickCandleMessage), Arg = 100 };
+
+		var restored = await RoundTripAsync(series);
+
+		restored.CandleType.AssertEqual(typeof(TickCandleMessage));
+		restored.Arg.AssertEqual(100);
+	}
+
+#pragma warning restore CS0618 // Type or member is obsolete
+
+	#endregion
 }

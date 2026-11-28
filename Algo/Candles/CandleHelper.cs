@@ -15,8 +15,9 @@ public static partial class CandleHelper
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="subscription">Subscription.</param>
 	/// <param name="provider">Candle builders provider.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Which market-data type is used as a source value. <see langword="null"/> if compression is impossible.</returns>
-	public static DataType TryGetCandlesBuildFrom(this IMessageAdapter adapter, MarketDataMessage subscription, CandleBuilderProvider provider)
+	public static async ValueTask<DataType> TryGetCandlesBuildFromAsync(this IMessageAdapter adapter, MarketDataMessage subscription, CandleBuilderProvider provider, CancellationToken cancellationToken)
 	{
 		if (adapter == null)
 			throw new ArgumentNullException(nameof(adapter));
@@ -38,7 +39,7 @@ public static partial class CandleHelper
 		if (buildFrom is not null && !DataType.CandleSources.Contains(buildFrom))
 			buildFrom = null;
 
-		buildFrom ??= adapter.GetSupportedMarketDataTypes(subscription.SecurityId, subscription.From, subscription.To).Intersect(DataType.CandleSources).OrderBy(t =>
+		buildFrom ??= (await adapter.GetSupportedMarketDataTypesAsync(subscription.SecurityId, subscription.From, subscription.To).ToArrayAsync(cancellationToken)).Intersect(DataType.CandleSources).OrderBy(t =>
 		{
 			// by priority
 			if (t == DataType.Ticks)
@@ -53,7 +54,7 @@ public static partial class CandleHelper
 				return 4;
 		}).FirstOrDefault();
 
-		if (buildFrom == null || !adapter.GetSupportedMarketDataTypes(subscription.SecurityId, subscription.From, subscription.To).Contains(buildFrom))
+		if (buildFrom == null || !await adapter.GetSupportedMarketDataTypesAsync(subscription.SecurityId, subscription.From, subscription.To).ContainsAsync(buildFrom, cancellationToken: cancellationToken))
 			return null;
 
 		return buildFrom;
@@ -182,9 +183,7 @@ public static partial class CandleHelper
 	/// <returns>Tick trades.</returns>
 	public static IEnumerable<ExecutionMessage> ToTrades<TCandle>(this IEnumerable<TCandle> candles, decimal volumeStep)
 		where TCandle : ICandleMessage
-	{
-		return new TradeEnumerable<TCandle>(candles, volumeStep);
-	}
+		=> candles.ToAsyncEnumerable().ToTrades(volumeStep).ToBlockingEnumerable();
 
 	/// <summary>
 	/// To get candle time frames relatively to the exchange working hours.
@@ -199,6 +198,23 @@ public static partial class CandleHelper
 			throw new ArgumentNullException(nameof(board));
 
 		return timeFrame.GetCandleBounds(currentTime, board.TimeZone, board.WorkingTime);
+	}
+
+	// The time zone and working time the candles of a subscription are counted in: the board's for regular trading hours only,
+	// and a subscription to every security has no board of its own.
+	internal static (TimeZoneInfo zone, WorkingTime time) GetCandleTime(this IExchangeInfoProvider exchangeInfoProvider, MarketDataMessage message)
+	{
+		if (exchangeInfoProvider is null)
+			throw new ArgumentNullException(nameof(exchangeInfoProvider));
+
+		if (message is null)
+			throw new ArgumentNullException(nameof(message));
+
+		var board = message.IsRegularTradingHours == true && !message.SecurityId.BoardCode.IsEmpty()
+			? exchangeInfoProvider.GetOrCreateBoard(message.SecurityId.BoardCode)
+			: ExchangeBoard.Associated;
+
+		return (board.TimeZone, board.WorkingTime);
 	}
 
 	/// <summary>
@@ -601,95 +617,6 @@ public static partial class CandleHelper
 		};
 	}
 
-	private class TradeEnumerable<TCandle> : SimpleEnumerable<ExecutionMessage>//, IEnumerableEx<ExecutionMessage>
-		where TCandle : ICandleMessage
-	{
-		private sealed class TradeEnumerator(IEnumerable<TCandle> candles, decimal volumeStep) : IEnumerator<ExecutionMessage>
-		{
-			private readonly IEnumerator<TCandle> _valuesEnumerator = candles.GetEnumerator();
-			private IEnumerator<ExecutionMessage> _currCandleEnumerator;
-			private readonly int _decimals = volumeStep.GetCachedDecimals();
-			private readonly (Sides? side, decimal price, decimal volume, DateTime time)[] _ticks = new (Sides?, decimal, decimal, DateTime)[4];
-
-			private IEnumerable<ExecutionMessage> ToTicks(TCandle candleMsg)
-			{
-				candleMsg.ConvertToTrades(volumeStep, _decimals, _ticks);
-
-				foreach (var t in _ticks)
-				{
-					if (t == default)
-						yield break;
-
-					yield return t.ToTickMessage(candleMsg.SecurityId, candleMsg.LocalTime);
-				}
-			}
-
-			public bool MoveNext()
-			{
-				if (_currCandleEnumerator == null)
-				{
-					if (_valuesEnumerator.MoveNext())
-					{
-						_currCandleEnumerator = ToTicks(_valuesEnumerator.Current).GetEnumerator();
-					}
-					else
-					{
-						Current = null;
-						return false;
-					}
-				}
-
-				if (_currCandleEnumerator.MoveNext())
-				{
-					Current = _currCandleEnumerator.Current;
-					return true;
-				}
-
-				if (_valuesEnumerator.MoveNext())
-				{
-					_currCandleEnumerator = ToTicks(_valuesEnumerator.Current).GetEnumerator();
-
-					_currCandleEnumerator.MoveNext();
-					Current = _currCandleEnumerator.Current;
-
-					return true;
-				}
-
-				Current = null;
-				return false;
-			}
-
-			public void Reset()
-			{
-				_valuesEnumerator.Reset();
-				Current = null;
-			}
-
-			public void Dispose()
-			{
-				Current = null;
-				_valuesEnumerator.Dispose();
-			}
-
-			public ExecutionMessage Current { get; private set; }
-
-			object IEnumerator.Current => Current;
-		}
-
-		public TradeEnumerable(IEnumerable<TCandle> candles, decimal volumeStep)
-			: base(() => new TradeEnumerator(candles, volumeStep))
-		{
-			if (candles == null)
-				throw new ArgumentNullException(nameof(candles));
-
-			//_values = candles;
-		}
-
-		//private readonly IEnumerableEx<CandleMessage> _values;
-
-		//public int Count => _values.Count * 4;
-	}
-
 	/// <summary>
 	/// <see cref="ICandleMessage.PriceLevels"/> with minimum <see cref="CandlePriceLevel.TotalVolume"/>.
 	/// </summary>
@@ -822,4 +749,194 @@ public static partial class CandleHelper
 #pragma warning disable CS0618 // Type or member is obsolete
 		=> candle1 is not null && candle2 is not null && ((candle1 is Candle && ReferenceEquals(candle1, candle2)) || candle1.OpenTime == candle2.OpenTime);
 #pragma warning restore CS0618 // Type or member is obsolete
+
+	private static IAsyncEnumerable<CandleMessage> ToCandlesAsync<TSourceMessage>(this IAsyncEnumerable<TSourceMessage> messages, MarketDataMessage mdMsg, Func<TSourceMessage, ICandleBuilderValueTransform> createTransform, CandleBuilderProvider candleBuilderProvider = null)
+		where TSourceMessage : Message
+	{
+		if (messages is null)
+			throw new ArgumentNullException(nameof(messages));
+
+		if (createTransform is null)
+			throw new ArgumentNullException(nameof(createTransform));
+
+		return Impl(messages, mdMsg, createTransform, candleBuilderProvider);
+
+		static async IAsyncEnumerable<CandleMessage> Impl(IAsyncEnumerable<TSourceMessage> messages, MarketDataMessage mdMsg, Func<TSourceMessage, ICandleBuilderValueTransform> createTransform, CandleBuilderProvider candleBuilderProvider, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			CandleMessage lastActiveCandle = null;
+
+			using var builder = candleBuilderProvider.CreateBuilder(mdMsg.DataType2.MessageType);
+
+			var subscription = new CandleBuilderSubscription(mdMsg);
+			var isFinishedOnly = mdMsg.IsFinishedOnly;
+
+			ICandleBuilderValueTransform transform = null;
+
+			await foreach (var message in messages.WithCancellation(cancellationToken))
+			{
+				transform ??= createTransform(message);
+
+				if (!transform.Process(message))
+					continue;
+
+				foreach (var candle in builder.Process(subscription, transform))
+				{
+					if (candle.State == CandleStates.Finished)
+					{
+						lastActiveCandle = null;
+						yield return candle;
+					}
+					else
+					{
+						if (!isFinishedOnly)
+							lastActiveCandle = candle;
+					}
+				}
+			}
+
+			if (lastActiveCandle != null)
+				yield return lastActiveCandle;
+		}
+	}
+
+	/// <summary>
+	/// To create candles from the tick trades collection.
+	/// </summary>
+	/// <param name="executions">Tick data.</param>
+	/// <param name="subscription">Market data subscription.</param>
+	/// <param name="candleBuilderProvider">Candle builders provider.</param>
+	/// <returns>Candles.</returns>
+	public static IAsyncEnumerable<CandleMessage> ToCandles(this IAsyncEnumerable<ExecutionMessage> executions, Subscription subscription, CandleBuilderProvider candleBuilderProvider = null)
+	{
+		if (subscription is null)
+			throw new ArgumentNullException(nameof(subscription));
+
+		return ToCandles(executions, subscription.MarketData, candleBuilderProvider);
+	}
+
+	/// <summary>
+	/// To create candles from the tick trades collection.
+	/// </summary>
+	/// <param name="executions">Tick data.</param>
+	/// <param name="mdMsg">Market data subscription.</param>
+	/// <param name="candleBuilderProvider">Candle builders provider.</param>
+	/// <returns>Candles.</returns>
+	public static IAsyncEnumerable<CandleMessage> ToCandles(this IAsyncEnumerable<ExecutionMessage> executions, MarketDataMessage mdMsg, CandleBuilderProvider candleBuilderProvider = null)
+	{
+		return executions.ToCandlesAsync(mdMsg, execMsg =>
+		{
+			if (execMsg.DataType == DataType.Ticks)
+				return new TickCandleBuilderValueTransform();
+			else if (execMsg.DataType == DataType.OrderLog)
+				return new OrderLogCandleBuilderValueTransform();
+			else
+				throw new ArgumentOutOfRangeException(nameof(execMsg), execMsg.DataType, LocalizedStrings.InvalidValue);
+		}, candleBuilderProvider);
+	}
+
+	/// <summary>
+	/// To create candles from the order books collection.
+	/// </summary>
+	/// <param name="depths">Market depths.</param>
+	/// <param name="subscription">Market data subscription.</param>
+	/// <param name="type">Type of candle depth based data.</param>
+	/// <param name="candleBuilderProvider">Candle builders provider.</param>
+	/// <returns>Candles.</returns>
+	public static IAsyncEnumerable<CandleMessage> ToCandles(this IAsyncEnumerable<QuoteChangeMessage> depths, Subscription subscription, Level1Fields type = Level1Fields.SpreadMiddle, CandleBuilderProvider candleBuilderProvider = null)
+	{
+		if (subscription is null)
+			throw new ArgumentNullException(nameof(subscription));
+
+		return ToCandles(depths, subscription.MarketData, type, candleBuilderProvider);
+	}
+
+	/// <summary>
+	/// To create candles from the order books collection.
+	/// </summary>
+	/// <param name="depths">Market depths.</param>
+	/// <param name="mdMsg">Market data subscription.</param>
+	/// <param name="type">Type of candle depth based data.</param>
+	/// <param name="candleBuilderProvider">Candle builders provider.</param>
+	/// <returns>Candles.</returns>
+	public static IAsyncEnumerable<CandleMessage> ToCandles(this IAsyncEnumerable<QuoteChangeMessage> depths, MarketDataMessage mdMsg, Level1Fields type = Level1Fields.SpreadMiddle, CandleBuilderProvider candleBuilderProvider = null)
+	{
+		return depths.ToCandlesAsync(mdMsg, quoteMsg => new QuoteCandleBuilderValueTransform(mdMsg.PriceStep, mdMsg.VolumeStep) { Type = type }, candleBuilderProvider);
+	}
+
+	/// <summary>
+	/// To create tick trades from candles.
+	/// </summary>
+	/// <param name="candles">Candles.</param>
+	/// <param name="volumeStep">Volume step.</param>
+	/// <returns>Tick trades.</returns>
+	public static IAsyncEnumerable<ExecutionMessage> ToTrades<TCandle>(this IAsyncEnumerable<TCandle> candles, decimal volumeStep)
+		where TCandle : ICandleMessage
+	{
+		if (candles is null)
+			throw new ArgumentNullException(nameof(candles));
+
+		return Impl(candles, volumeStep);
+
+		static async IAsyncEnumerable<ExecutionMessage> Impl(IAsyncEnumerable<TCandle> candles, decimal volumeStep, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			var decimals = volumeStep.GetCachedDecimals();
+			var ticks = new (Sides? side, decimal price, decimal volume, DateTime time)[4];
+
+			await foreach (var candle in candles.WithCancellation(cancellationToken))
+			{
+				candle.ConvertToTrades(volumeStep, decimals, ticks);
+
+				foreach (var t in ticks)
+				{
+					if (t == default)
+						break;
+
+					yield return t.ToTickMessage(candle.SecurityId, candle.LocalTime);
+				}
+			}
+		}
+	}
+
+	/// <summary>
+	/// Compress candles to bigger time-frame candles.
+	/// </summary>
+	/// <param name="source">Smaller time-frame candles.</param>
+	/// <param name="compressor">Compressor of candles from smaller time-frames to bigger.</param>
+	/// <param name="includeLastCandle">Output last active candle as finished.</param>
+	/// <returns>Bigger time-frame candles.</returns>
+	public static IAsyncEnumerable<CandleMessage> Compress(this IAsyncEnumerable<CandleMessage> source, BiggerTimeFrameCandleCompressor compressor, bool includeLastCandle)
+	{
+		if (source == null)
+			throw new ArgumentNullException(nameof(source));
+
+		if (compressor == null)
+			throw new ArgumentNullException(nameof(compressor));
+
+		return Impl(source, compressor, includeLastCandle);
+
+		static async IAsyncEnumerable<CandleMessage> Impl(IAsyncEnumerable<CandleMessage> source, BiggerTimeFrameCandleCompressor compressor, bool includeLastCandle, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			CandleMessage lastActiveCandle = null;
+
+			await foreach (var message in source.WithCancellation(cancellationToken))
+			{
+				foreach (var candleMessage in compressor.Process(message))
+				{
+					if (candleMessage.State == CandleStates.Finished)
+					{
+						lastActiveCandle = null;
+						yield return candleMessage;
+					}
+					else
+						lastActiveCandle = candleMessage;
+				}
+			}
+
+			if (!includeLastCandle || lastActiveCandle == null)
+				yield break;
+
+			lastActiveCandle.State = CandleStates.Finished;
+			yield return lastActiveCandle;
+		}
+	}
 }

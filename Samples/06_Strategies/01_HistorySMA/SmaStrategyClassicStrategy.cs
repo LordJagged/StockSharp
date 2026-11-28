@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 
+using Ecng.Common;
+
 using StockSharp.Algo.Indicators;
 using StockSharp.Algo.Strategies;
 using StockSharp.Messages;
@@ -121,7 +123,7 @@ namespace StockSharp.Samples.Strategies.HistorySMA
 				return;
 
 			// Calculate position size (increase position with each trade)
-			var volume = Volume + Math.Abs(Position);
+			var volume = Volume + Position.Abs();
 
 			// Execute trades based on signal
 			if (isShortLessCurrent)

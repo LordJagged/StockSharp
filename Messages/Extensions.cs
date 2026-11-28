@@ -1,41 +1,12 @@
 namespace StockSharp.Messages;
 
-using System.Collections;
-
 using Ecng.Reflection;
-using Ecng.Linq;
 
 /// <summary>
 /// Extension class.
 /// </summary>
 public static partial class Extensions
 {
-	private class StateChangeValidator<T>
-	{
-		private readonly bool[][] _map;
-
-		private readonly Func<T, int> _converter;
-
-		public StateChangeValidator(Func<T, int> converter)
-		{
-			_converter = converter ?? throw new ArgumentNullException(nameof(converter));
-
-			_map = new bool[Enumerator.GetValues<T>().Count()][];
-
-			for (var i = 0; i < _map.Length; i++)
-				_map[i] = new bool[_map.Length];
-		}
-
-		public bool this[T from, T to]
-		{
-			get => _map[_converter(from)][_converter(to)];
-			set => _map[_converter(from)][_converter(to)] = value;
-		}
-	}
-
-	private static readonly StateChangeValidator<OrderStates> _orderStateValidator;
-	private static readonly StateChangeValidator<ChannelStates> _channelStateValidator;
-
 	static Extensions()
 	{
 		static string TimeSpanToString(TimeSpan arg) => arg.ToString().Replace(':', '-');
@@ -59,28 +30,6 @@ public static partial class Extensions
 			};
 		}, pnf => $"{pnf.BoxSize}_{pnf.ReversalAmount}", a => a is not null && validateUnit(a.BoxSize) && a.ReversalAmount > 0);
 		RegisterCandleType(typeof(HeikinAshiCandleMessage), MessageTypes.CandleHeikinAshi, typeof(HeikinAshiCandleMessage).Name.Remove(nameof(Message)), StringToTimeSpan, TimeSpanToString, a => a > TimeSpan.Zero);
-
-		_orderStateValidator = new(s => (int)s);
-
-		_orderStateValidator[OrderStates.None, OrderStates.Pending] = true;
-		_orderStateValidator[OrderStates.None, OrderStates.Active] = true;
-		_orderStateValidator[OrderStates.None, OrderStates.Done] = true;
-		_orderStateValidator[OrderStates.None, OrderStates.Failed] = true;
-		_orderStateValidator[OrderStates.Pending, OrderStates.Active] = true;
-		_orderStateValidator[OrderStates.Pending, OrderStates.Failed] = true;
-		_orderStateValidator[OrderStates.Active, OrderStates.Done] = true;
-
-		_channelStateValidator = new(s => (int)s);
-
-		_channelStateValidator[ChannelStates.Stopped, ChannelStates.Starting] = true;
-		_channelStateValidator[ChannelStates.Starting, ChannelStates.Stopped] = true;
-		_channelStateValidator[ChannelStates.Starting, ChannelStates.Started] = true;
-		_channelStateValidator[ChannelStates.Started, ChannelStates.Stopping] = true;
-		_channelStateValidator[ChannelStates.Started, ChannelStates.Suspending] = true;
-		_channelStateValidator[ChannelStates.Suspending, ChannelStates.Suspended] = true;
-		_channelStateValidator[ChannelStates.Suspended, ChannelStates.Starting] = true;
-		_channelStateValidator[ChannelStates.Suspended, ChannelStates.Stopping] = true;
-		_channelStateValidator[ChannelStates.Stopping, ChannelStates.Stopped] = true;
 	}
 
 	/// <summary>
@@ -97,7 +46,7 @@ public static partial class Extensions
 		if (pfName.IsEmpty())
 			throw new ArgumentNullException(nameof(pfName));
 
-		var time = adapter.CurrentTimeUtc;
+		var time = adapter.CurrentTime;
 
 		return new PositionChangeMessage
 		{
@@ -123,7 +72,7 @@ public static partial class Extensions
 		if (pfName.IsEmpty())
 			throw new ArgumentNullException(nameof(pfName));
 
-		var time = adapter.CurrentTimeUtc;
+		var time = adapter.CurrentTime;
 
 		return new PositionChangeMessage
 		{
@@ -266,22 +215,31 @@ public static partial class Extensions
 	}
 
 	/// <summary>
-	/// Cast <see cref="OrderMessage"/> to the <see cref="ExecutionMessage"/>.
+	/// Create a rejection of the specified order request.
 	/// </summary>
 	/// <param name="message"><see cref="OrderMessage"/>.</param>
 	/// <param name="error">Error info.</param>
 	/// <returns><see cref="ExecutionMessage"/>.</returns>
-	public static ExecutionMessage CreateReply(this OrderMessage message, Exception error = null)
+	/// <exception cref="ArgumentException"><paramref name="message"/> asks for a snapshot rather than naming an order.</exception>
+	public static ExecutionMessage CreateReply(this OrderMessage message, Exception error)
 	{
 		if (message is null)
 			throw new ArgumentNullException(nameof(message));
 
+		if (error is null)
+			throw new ArgumentNullException(nameof(error));
+
+		// OrderStatusMessage is an OrderCancelMessage by inheritance, but it asks for a snapshot and
+		// names no order. Refusing it this way hands the receiver an order nobody placed.
+		if (message is OrderStatusMessage)
+			throw new ArgumentException($"{nameof(OrderStatusMessage)} names no order to reject.", nameof(message));
+
+		// The rejection names the request and nothing else. Both sides number their own orders, so
+		// the transaction identifies the order without repeating what the request already said.
 		var reply = message.TransactionId.CreateOrderReply(message.LocalTime);
 
 		reply.Error = error;
-
-		if (error != null)
-			reply.OrderState = OrderStates.Failed;
+		reply.OrderState = OrderStates.Failed;
 
 		return reply;
 	}
@@ -483,7 +441,7 @@ public static partial class Extensions
 	}
 
 	/// <summary>
-	/// Add time-frames into <see cref="IMessageAdapter.GetSupportedMarketDataTypes"/>.
+	/// Add time-frames into <see cref="IMessageAdapter.GetSupportedMarketDataTypesAsync"/>.
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="timeFrames">Time-frames.</param>
@@ -500,7 +458,7 @@ public static partial class Extensions
 	}
 
 	/// <summary>
-	/// Add market data type into <see cref="IMessageAdapter.GetSupportedMarketDataTypes"/>.
+	/// Add market data type into <see cref="IMessageAdapter.GetSupportedMarketDataTypesAsync"/>.
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="dataType">Data type info.</param>
@@ -513,7 +471,7 @@ public static partial class Extensions
 	}
 
 	/// <summary>
-	/// Remove market data type from <see cref="IMessageAdapter.GetSupportedMarketDataTypes"/>.
+	/// Remove market data type from <see cref="IMessageAdapter.GetSupportedMarketDataTypesAsync"/>.
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="type">Market data type.</param>
@@ -604,7 +562,7 @@ public static partial class Extensions
 	/// <returns><see cref="MessageTypes"/> value.</returns>
 	public static MessageTypes ToMessageType(this Type type)
 	{
-		lock (_messageTypeMap.SyncRoot)
+		using (_messageTypeMap.EnterScope())
 		{
 			if (_messageTypeMap.TryGetKey(type, out var enumVal))
 				return enumVal;
@@ -624,7 +582,7 @@ public static partial class Extensions
 	/// <returns><see cref="Type"/> value.</returns>
 	public static Type ToMessageType(this MessageTypes type)
 	{
-		lock (_messageTypeMap.SyncRoot)
+		using (_messageTypeMap.EnterScope())
 		{
 			if (_messageTypeMap.TryGetValue(type, out var typeVal))
 				return typeVal;
@@ -723,7 +681,7 @@ public static partial class Extensions
 		{ DataType.OrderLog, "orderLog" },
 		{ DataType.Transactions, "transactions" },
 		{ DataType.MarketDepth, "quotes" },
-		{ DataType.Level1, "security" },
+		{ DataType.Level1, "level1" },
 		{ DataType.PositionChanges, "position" },
 		{ DataType.News, "news" },
 		{ DataType.Board, "board" },
@@ -741,6 +699,10 @@ public static partial class Extensions
 
 		if (info != null)
 			return info;
+
+		// backward compatibility: old Level1 files were named "security"
+		if (fileName.EqualsIgnoreCase("security"))
+			return DataType.Level1;
 
 		if (!fileName.StartsWithIgnoreCase("candles_"))
 			return null;
@@ -845,7 +807,10 @@ public static partial class Extensions
 		_candleDataTypes.Add(type, messageType);
 		_dataTypeArgConverters.Add(messageType, (p1, p2));
 		_fileNames.Add(DataType.Create(messageType, null), fileName);
-		_candleArgTypes.Add(messageType, messageType.CreateInstance<ICandleMessage>().ArgType);
+		// The arg type is what this registration is generic over, so it needs no instance. Creating one
+		// reflectively also kept the parameterless constructor alive only by convention, which a trimmed or
+		// NativeAOT build does not honour.
+		_candleArgTypes.Add(messageType, typeof(TArg));
 		_candleArgValidators.Add(messageType, a => argValidator((TArg)a));
 
 		if (isBuildOnly)
@@ -870,8 +835,9 @@ public static partial class Extensions
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="subscription">Subscription.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns><see langword="true"/> if the specified subscription request is supported, otherwise, <see langword="false"/>.</returns>
-	public static bool IsCandlesSupported(this IMessageAdapter adapter, MarketDataMessage subscription)
+	public static ValueTask<bool> IsCandlesSupportedAsync(this IMessageAdapter adapter, MarketDataMessage subscription, CancellationToken cancellationToken)
 	{
 		if (adapter == null)
 			throw new ArgumentNullException(nameof(adapter));
@@ -879,7 +845,7 @@ public static partial class Extensions
 		if (subscription == null)
 			throw new ArgumentNullException(nameof(subscription));
 
-		return adapter.GetSupportedMarketDataTypes(subscription.SecurityId, subscription.From, subscription.To).Contains(subscription.DataType2);
+		return adapter.GetSupportedMarketDataTypesAsync(subscription.SecurityId, subscription.From, subscription.To).ContainsAsync(subscription.DataType2, cancellationToken: cancellationToken);
 	}
 
 	/// <summary>
@@ -890,12 +856,24 @@ public static partial class Extensions
 	/// <param name="from">The initial date from which you need to get data.</param>
 	/// <param name="to">The final date by which you need to get data.</param>
 	/// <returns>Possible time-frames.</returns>
+	[Obsolete("Use GetTimeFramesAsync instead.")]
 	public static IEnumerable<TimeSpan> GetTimeFrames(this IMessageAdapter adapter, SecurityId securityId = default, DateTime? from = null, DateTime? to = null)
+		=> adapter.GetTimeFramesAsync(securityId, from, to).ToBlockingEnumerable();
+
+	/// <summary>
+	/// Get possible time-frames for the specified instrument.
+	/// </summary>
+	/// <param name="adapter">Trading system adapter.</param>
+	/// <param name="securityId">Security ID.</param>
+	/// <param name="from">The initial date from which you need to get data.</param>
+	/// <param name="to">The final date by which you need to get data.</param>
+	/// <returns>Possible time-frames.</returns>
+	public static IAsyncEnumerable<TimeSpan> GetTimeFramesAsync(this IMessageAdapter adapter, SecurityId securityId = default, DateTime? from = null, DateTime? to = null)
 	{
 		if (adapter is null)
 			throw new ArgumentNullException(nameof(adapter));
 
-		return adapter.GetSupportedMarketDataTypes(securityId, from, to).Where(dt => dt.IsTFCandles).Select(dt => dt.Arg).OfType<TimeSpan>();
+		return adapter.GetSupportedMarketDataTypesAsync(securityId, from, to).Where(dt => dt.IsTFCandles).Select(dt => dt.Arg).OfType<TimeSpan>();
 	}
 
 	/// <summary>
@@ -968,17 +946,18 @@ public static partial class Extensions
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	/// <param name="type">Message type.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns><see langword="true"/> if the specified message type is supported, otherwise, <see langword="false"/>.</returns>
-	public static bool IsMarketDataTypeSupported(this IMessageAdapter adapter, DataType type)
+	public static ValueTask<bool> IsMarketDataTypeSupportedAsync(this IMessageAdapter adapter, DataType type, CancellationToken cancellationToken)
 	{
 		if (adapter == null)
 			throw new ArgumentNullException(nameof(adapter));
 
-		return adapter.GetSupportedMarketDataTypes().Contains(type);
+		return adapter.GetSupportedMarketDataTypesAsync().ContainsAsync(type, cancellationToken: cancellationToken);
 	}
 
 	/// <summary>
-	/// Remove all market data types from <see cref="IMessageAdapter.GetSupportedMarketDataTypes"/>.
+	/// Remove all market data types from <see cref="IMessageAdapter.GetSupportedMarketDataTypesAsync"/>.
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
 	public static void RemoveSupportedAllMarketDataTypes(this MessageAdapter adapter)
@@ -999,7 +978,7 @@ public static partial class Extensions
 		if (messageType == null)
 			throw new ArgumentNullException(nameof(messageType));
 
-		return messageType.IsSubclassOf(typeof(CandleMessage));
+		return DataType.IsCandleMessageType(messageType);
 	}
 
 	/// <summary>
@@ -1070,7 +1049,7 @@ public static partial class Extensions
 	public static bool IsObsolete(this Level1Fields field) => field.GetAttributeOfType<ObsoleteAttribute>() != null;
 
 	/// <summary>
-	/// Try to initialize <see cref="Message.LocalTime"/> by <see cref="ILogSource.CurrentTimeUtc"/>.
+	/// Try to initialize <see cref="Message.LocalTime"/> by <see cref="ILogSource.CurrentTime"/>.
 	/// </summary>
 	/// <param name="message">Message.</param>
 	/// <param name="source">Source.</param>
@@ -1083,7 +1062,7 @@ public static partial class Extensions
 			throw new ArgumentNullException(nameof(source));
 
 		if (message.LocalTime == default)
-			message.LocalTime = source.CurrentTimeUtc;
+			message.LocalTime = source.CurrentTime;
 	}
 
 	/// <summary>
@@ -1242,120 +1221,6 @@ public static partial class Extensions
 	}
 
 	/// <summary>
-	/// Get period for schedule.
-	/// </summary>
-	/// <param name="time">Trading schedule.</param>
-	/// <param name="date">The date in time for search of appropriate period.</param>
-	/// <returns>The schedule period. If no period is appropriate, <see langword="null" /> is returned.</returns>
-	public static WorkingTimePeriod GetPeriod(this WorkingTime time, DateTime date)
-	{
-		if (time == null)
-			throw new ArgumentNullException(nameof(time));
-
-		return time.Periods.FirstOrDefault(p => p.Till >= date);
-	}
-
-	private const string _dateFormat = "yyyyMMdd";
-	private const string _timeFormat = "hh\\:mm";
-
-	/// <summary>
-	/// Encode <see cref="WorkingTime.Periods"/> to string.
-	/// </summary>
-	/// <param name="periods">Schedule validity periods.</param>
-	/// <returns>Encoded string.</returns>
-	public static string EncodeToString(this IEnumerable<WorkingTimePeriod> periods)
-	{
-		return periods.Select(p => $"{p.Till:yyyyMMdd}=" + p.Times.Select(r => $"{r.Min:hh\\:mm}-{r.Max:hh\\:mm}").Join("--") + "=" + p.SpecialDays.Select(p2 => $"{p2.Key}:" + p2.Value.Select(r => $"{r.Min:hh\\:mm}-{r.Max:hh\\:mm}").Join("--")).Join("//")).Join(",");
-	}
-
-	/// <summary>
-	/// Decode from string to <see cref="WorkingTime.Periods"/>.
-	/// </summary>
-	/// <param name="input">Encoded string.</param>
-	/// <returns>Schedule validity periods.</returns>
-	public static IEnumerable<WorkingTimePeriod> DecodeToPeriods(this string input)
-	{
-		var periods = new List<WorkingTimePeriod>();
-
-		if (input.IsEmpty())
-			return periods;
-
-		try
-		{
-			foreach (var str in input.SplitByComma())
-			{
-				var parts = str.Split('=');
-				periods.Add(new WorkingTimePeriod
-				{
-					Till = parts[0].ToDateTime(_dateFormat).UtcKind(),
-					Times = [.. parts[1].SplitBySep("--").Select(s =>
-					{
-						var parts2 = s.Split('-');
-						return new Range<TimeSpan>(parts2[0].ToTimeSpan(_timeFormat), parts2[1].ToTimeSpan(_timeFormat));
-					})],
-					SpecialDays = parts[2].SplitBySep("//").Select(s =>
-					{
-						var idx = s.IndexOf(':');
-						return new KeyValuePair<DayOfWeek, Range<TimeSpan>[]>(s.Substring(0, idx).To<DayOfWeek>(), [.. s.Substring(idx + 1).SplitBySep("--").Select(s2 =>
-						{
-							var parts3 = s2.Split('-');
-							return new Range<TimeSpan>(parts3[0].ToTimeSpan(_timeFormat), parts3[1].ToTimeSpan(_timeFormat));
-						})]);
-					}).ToDictionary()
-				});
-			}
-		}
-		catch (Exception ex)
-		{
-			throw new InvalidOperationException(LocalizedStrings.ErrorParsing.Put(input), ex);
-		}
-
-		return periods;
-	}
-
-	/// <summary>
-	/// Encode <see cref="WorkingTime.SpecialDays"/> to string.
-	/// </summary>
-	/// <param name="specialDays">Special working days and holidays.</param>
-	/// <returns>Encoded string.</returns>
-	public static string EncodeToString(this IDictionary<DateTime, Range<TimeSpan>[]> specialDays)
-	{
-		return specialDays.Select(p => $"{p.Key:yyyyMMdd}=" + p.Value.Select(r => $"{r.Min:hh\\:mm}-{r.Max:hh\\:mm}").Join("--")).JoinComma();
-	}
-
-	/// <summary>
-	/// Decode from string to <see cref="WorkingTime.SpecialDays"/>.
-	/// </summary>
-	/// <param name="input">Encoded string.</param>
-	/// <returns>Special working days and holidays.</returns>
-	public static IDictionary<DateTime, Range<TimeSpan>[]> DecodeToSpecialDays(this string input)
-	{
-		var specialDays = new Dictionary<DateTime, Range<TimeSpan>[]>();
-
-		if (input.IsEmpty())
-			return specialDays;
-
-		try
-		{
-			foreach (var str in input.SplitByComma())
-			{
-				var parts = str.Split('=');
-				specialDays[parts[0].ToDateTime(_dateFormat)] = [.. parts[1].SplitBySep("--").Select(s =>
-				{
-					var parts2 = s.Split('-');
-					return new Range<TimeSpan>(parts2[0].ToTimeSpan(_timeFormat), parts2[1].ToTimeSpan(_timeFormat));
-				})];
-			}
-		}
-		catch (Exception ex)
-		{
-			throw new InvalidOperationException(LocalizedStrings.ErrorParsing.Put(input), ex);
-		}
-
-		return specialDays;
-	}
-
-	/// <summary>
 	/// Is the specified adapter support market-data.
 	/// </summary>
 	/// <param name="adapter">Adapter.</param>
@@ -1457,7 +1322,7 @@ public static partial class Extensions
 			message.SecurityType = type.Value;
 		else if (types != null)
 		{
-			var set = types.ToSet();
+			var set = types.ToHashSet();
 
 			if (set.Count <= 0)
 				return;
@@ -1976,6 +1841,57 @@ public static partial class Extensions
 	}
 
 	/// <summary>
+	/// Check subscription identifiers in the specified message.
+	/// </summary>
+	/// <param name="message">Message.</param>
+	/// <returns>Identifiers.</returns>
+	public static bool HasSubscriptionId(this ISubscriptionIdMessage message)
+	{
+		if (message == null)
+			throw new ArgumentNullException(nameof(message));
+
+		if (message.SubscriptionIds != null)
+			return message.SubscriptionIds.Length > 0;
+		else if (message.SubscriptionId > 0)
+			return true;
+
+		return false;
+	}
+
+	/// <summary>
+	/// Get identifiers of the requests the specified message answers.
+	/// </summary>
+	/// <remarks>
+	/// Extends <see cref="GetSubscriptionIds(ISubscriptionIdMessage)"/> by the case of a reply that carries
+	/// no subscription tag at all: such a message names only <see cref="IOriginalTransactionIdMessage.OriginalTransactionId"/>,
+	/// the transaction of the request it answers, and that transaction is the single subscription it belongs to.
+	/// Null is rejected the same way as by the neighbouring methods: a message being dispatched is never absent,
+	/// so a null here is a defect of the caller and must surface instead of passing for "answers nothing".
+	/// </remarks>
+	/// <param name="message">Message.</param>
+	/// <returns>Identifiers, empty when the message answers nothing.</returns>
+	/// <exception cref="ArgumentNullException"><paramref name="message"/> is <see langword="null"/>.</exception>
+	public static long[] GetAnsweredSubscriptionIds(this Message message)
+	{
+		if (message is null)
+			throw new ArgumentNullException(nameof(message));
+
+		if (message is ISubscriptionIdMessage subscrMsg)
+		{
+			if (subscrMsg.SubscriptionIds is { Length: > 0 } ids)
+				return ids;
+
+			if (subscrMsg.SubscriptionId != 0)
+				return [subscrMsg.SubscriptionId];
+		}
+
+		if (message is IOriginalTransactionIdMessage originMsg && originMsg.OriginalTransactionId != 0)
+			return [originMsg.OriginalTransactionId];
+
+		return [];
+	}
+
+	/// <summary>
 	/// Determines whether the <paramref name="execMsg"/> contains market-data info.
 	/// </summary>
 	/// <param name="execMsg">The message contains information about the execution.</param>
@@ -2196,7 +2112,8 @@ public static partial class Extensions
 	/// <param name="dataType">Data type info.</param>
 	/// <param name="iterationInterval">Interval between iterations.</param>
 	/// <returns>Step.</returns>
-	public static TimeSpan GetHistoryStepSize(this IMessageAdapter adapter, SecurityId securityId, DataType dataType, out TimeSpan iterationInterval)
+	[Obsolete("Sync mode is obsolete.")]
+	public static TimeSpan GetDefaultHistoryStepSize(this IMessageAdapter adapter, SecurityId securityId, DataType dataType, out TimeSpan iterationInterval)
 	{
 		if (adapter == null)
 			throw new ArgumentNullException(nameof(adapter));
@@ -2208,7 +2125,7 @@ public static partial class Extensions
 
 		if (dataType.IsTFCandles)
 		{
-			if (!adapter.CheckTimeFrameByRequest && !adapter.GetSupportedMarketDataTypes(securityId).Contains(dataType))
+			if (!adapter.CheckTimeFrameByRequest && !AsyncHelper.Run(() => adapter.GetSupportedMarketDataTypesAsync(securityId).ContainsAsync(dataType)))
 				return TimeSpan.Zero;
 
 			var tf = dataType.GetTimeFrame();
@@ -2233,6 +2150,7 @@ public static partial class Extensions
 	/// </summary>
 	/// <param name="dataType">Data type info.</param>
 	/// <returns>Max items count.</returns>
+	[Obsolete("Sync mode is obsolete.")]
 	public static int? GetDefaultMaxCount(this DataType dataType)
 	{
 		if (dataType == DataType.Ticks ||
@@ -2258,241 +2176,6 @@ public static partial class Extensions
 	/// Anonymous account.
 	/// </summary>
 	public const string AnonymousPortfolioName = "Anonymous_SS";
-
-	private class TickEnumerable : SimpleEnumerable<ExecutionMessage>//, IEnumerableEx<ExecutionMessage>
-	{
-		private class TickEnumerator(IEnumerator<Level1ChangeMessage> level1Enumerator) : IEnumerator<ExecutionMessage>
-		{
-			private readonly IEnumerator<Level1ChangeMessage> _level1Enumerator = level1Enumerator ?? throw new ArgumentNullException(nameof(level1Enumerator));
-
-			public ExecutionMessage Current { get; private set; }
-
-			bool IEnumerator.MoveNext()
-			{
-				while (_level1Enumerator.MoveNext())
-				{
-					var level1 = _level1Enumerator.Current;
-
-					if (!level1.IsContainsTick())
-						continue;
-
-					Current = level1.ToTick();
-					return true;
-				}
-
-				Current = null;
-				return false;
-			}
-
-			public void Reset()
-			{
-				_level1Enumerator.Reset();
-				Current = null;
-			}
-
-			object IEnumerator.Current => Current;
-
-			void IDisposable.Dispose()
-			{
-				Current = null;
-				_level1Enumerator.Dispose();
-
-				GC.SuppressFinalize(this);
-			}
-		}
-
-		//private readonly IEnumerable<Level1ChangeMessage> _level1;
-
-		public TickEnumerable(IEnumerable<Level1ChangeMessage> level1)
-			: base(() => new TickEnumerator(level1.GetEnumerator()))
-		{
-			if (level1 == null)
-				throw new ArgumentNullException(nameof(level1));
-
-			//_level1 = level1;
-		}
-
-		//int IEnumerableEx.Count => _level1.Count;
-	}
-
-	/// <summary>
-	/// To convert level1 data into tick data.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>Tick data.</returns>
-	public static IEnumerable<ExecutionMessage> ToTicks(this IEnumerable<Level1ChangeMessage> level1)
-	{
-		return new TickEnumerable(level1);
-	}
-
-	/// <summary>
-	/// To check, are there tick data in the level1 data.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>The test result.</returns>
-	public static bool IsContainsTick(this Level1ChangeMessage level1)
-	{
-		if (level1 == null)
-			throw new ArgumentNullException(nameof(level1));
-
-		return level1.Changes.ContainsKey(Level1Fields.LastTradePrice);
-	}
-
-	/// <summary>
-	/// To convert level1 data into tick data.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>Tick data.</returns>
-	public static ExecutionMessage ToTick(this Level1ChangeMessage level1)
-	{
-		if (level1 == null)
-			throw new ArgumentNullException(nameof(level1));
-
-		return new ExecutionMessage
-		{
-			DataTypeEx = DataType.Ticks,
-			SecurityId = level1.SecurityId,
-			TradeId = (long?)level1.TryGet(Level1Fields.LastTradeId),
-			TradePrice = level1.TryGetDecimal(Level1Fields.LastTradePrice),
-			TradeVolume = level1.TryGetDecimal(Level1Fields.LastTradeVolume),
-			OriginSide = (Sides?)level1.TryGet(Level1Fields.LastTradeOrigin),
-			ServerTime = (DateTime?)level1.TryGet(Level1Fields.LastTradeTime) ?? level1.ServerTime,
-			IsUpTick = (bool?)level1.TryGet(Level1Fields.LastTradeUpDown),
-			LocalTime = level1.LocalTime,
-			BuildFrom = level1.BuildFrom ?? DataType.Level1,
-		};
-	}
-
-	/// <summary>
-	/// To check, are there <see cref="DataType.IsCandles"/> in the level1 data.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>The test result.</returns>
-	public static bool IsContainsCandle(this Level1ChangeMessage level1)
-	{
-		if (level1 is null)
-			throw new ArgumentNullException(nameof(level1));
-
-		var changes = level1.Changes;
-
-		return
-			changes.ContainsKey(Level1Fields.OpenPrice) ||
-			changes.ContainsKey(Level1Fields.HighPrice) ||
-			changes.ContainsKey(Level1Fields.LowPrice) ||
-			changes.ContainsKey(Level1Fields.ClosePrice);
-	}
-
-	private class OrderBookEnumerable : SimpleEnumerable<QuoteChangeMessage>//, IEnumerableEx<QuoteChangeMessage>
-	{
-		private class OrderBookEnumerator(IEnumerator<Level1ChangeMessage> level1Enumerator) : IEnumerator<QuoteChangeMessage>
-		{
-			private readonly IEnumerator<Level1ChangeMessage> _level1Enumerator = level1Enumerator ?? throw new ArgumentNullException(nameof(level1Enumerator));
-
-			private decimal? _prevBidPrice;
-			private decimal? _prevBidVolume;
-			private decimal? _prevAskPrice;
-			private decimal? _prevAskVolume;
-
-			public QuoteChangeMessage Current { get; private set; }
-
-			bool IEnumerator.MoveNext()
-			{
-				while (_level1Enumerator.MoveNext())
-				{
-					var level1 = _level1Enumerator.Current;
-
-					if (!level1.IsContainsQuotes())
-						continue;
-
-					var prevBidPrice = _prevBidPrice;
-					var prevBidVolume = _prevBidVolume;
-					var prevAskPrice = _prevAskPrice;
-					var prevAskVolume = _prevAskVolume;
-
-					_prevBidPrice = level1.TryGetDecimal(Level1Fields.BestBidPrice) ?? _prevBidPrice;
-					_prevBidVolume = level1.TryGetDecimal(Level1Fields.BestBidVolume) ?? _prevBidVolume;
-					_prevAskPrice = level1.TryGetDecimal(Level1Fields.BestAskPrice) ?? _prevAskPrice;
-					_prevAskVolume = level1.TryGetDecimal(Level1Fields.BestAskVolume) ?? _prevAskVolume;
-
-					if (_prevBidPrice == 0)
-						_prevBidPrice = null;
-
-					if (_prevAskPrice == 0)
-						_prevAskPrice = null;
-
-					if (prevBidPrice == _prevBidPrice && prevBidVolume == _prevBidVolume && prevAskPrice == _prevAskPrice && prevAskVolume == _prevAskVolume)
-						continue;
-
-					Current = new QuoteChangeMessage
-					{
-						SecurityId = level1.SecurityId,
-						LocalTime = level1.LocalTime,
-						ServerTime = level1.ServerTime,
-						Bids = _prevBidPrice == null ? [] : [new QuoteChange(_prevBidPrice.Value, _prevBidVolume ?? 0)],
-						Asks = _prevAskPrice == null ? [] : [new QuoteChange(_prevAskPrice.Value, _prevAskVolume ?? 0)],
-						BuildFrom = level1.BuildFrom ?? DataType.Level1,
-					};
-
-					return true;
-				}
-
-				Current = null;
-				return false;
-			}
-
-			public void Reset()
-			{
-				_level1Enumerator.Reset();
-				Current = null;
-			}
-
-			object IEnumerator.Current => Current;
-
-			void IDisposable.Dispose()
-			{
-				Current = null;
-				_level1Enumerator.Dispose();
-
-				GC.SuppressFinalize(this);
-			}
-		}
-
-		//private readonly IEnumerable<Level1ChangeMessage> _level1;
-
-		public OrderBookEnumerable(IEnumerable<Level1ChangeMessage> level1)
-			: base(() => new OrderBookEnumerator(level1.GetEnumerator()))
-		{
-			if (level1 == null)
-				throw new ArgumentNullException(nameof(level1));
-
-			//_level1 = level1;
-		}
-
-		//int IEnumerableEx.Count => _level1.Count;
-	}
-
-	/// <summary>
-	/// To convert level1 data into order books.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>Market depths.</returns>
-	public static IEnumerable<QuoteChangeMessage> ToOrderBooks(this IEnumerable<Level1ChangeMessage> level1)
-	{
-		return new OrderBookEnumerable(level1);
-	}
-
-	/// <summary>
-	/// To check, are there quotes in the level1.
-	/// </summary>
-	/// <param name="level1">Level1 data.</param>
-	/// <returns>Quotes.</returns>
-	public static bool IsContainsQuotes(this Level1ChangeMessage level1)
-	{
-		if (level1 == null)
-			throw new ArgumentNullException(nameof(level1));
-
-		return level1.Changes.ContainsKey(Level1Fields.BestBidPrice) || level1.Changes.ContainsKey(Level1Fields.BestAskPrice);
-	}
 
 	/// <summary>
 	/// To get the price increment on the basis of accuracy.
@@ -2554,21 +2237,44 @@ public static partial class Extensions
 	/// <returns>Currency type. If the value is empty, <see langword="null" /> will be returned.</returns>
 	public static CurrencyTypes? FromMicexCurrencyName(this string name, Action<Exception> errorHandler)
 	{
-		if (name.IsEmpty() || _ignoreCurrs.Contains(name))
-			return null;
+        if (errorHandler is null)
+            throw new ArgumentNullException(nameof(errorHandler));
 
-		if (errorHandler is null)
-			throw new ArgumentNullException(nameof(errorHandler));
+        var (currency, error) = FromMicexCurrencyName(name);
+
+		if (currency is not null)
+			return currency;
+
+		if (error is not null)
+			errorHandler(error);
+
+		return null;
+	}
+
+	/// <summary>
+	/// To convert the currency name in the MICEX format into <see cref="CurrencyTypes"/>.
+	/// </summary>
+	/// <param name="name">The currency name in the MICEX format.</param>
+	/// <returns>Currency type. If the value is empty, <see langword="null" /> will be returned.</returns>
+	public static (CurrencyTypes? currency, Exception error) FromMicexCurrencyName(this string name)
+	{
+		if (name.IsEmpty() || _ignoreCurrs.Contains(name))
+			return default;
 
 		try
 		{
-			return name.To<CurrencyTypes>();
+			// MICEX names the rouble in more than one way, and only one of them is the ISO code the enum
+			// carries, so the others are mapped here rather than left to fail parsing.
+			return (name switch
+			{
+				"SUR" or "RUR" => CurrencyTypes.RUB,
+				_ => name.To<CurrencyTypes>(),
+			}, null);
 		}
 		catch (Exception ex)
 		{
 			_ignoreCurrs.Add(name);
-			errorHandler(ex);
-			return null;
+			return (null, ex);
 		}
 	}
 
@@ -2615,123 +2321,6 @@ public static partial class Extensions
 			PositionChangeTypes.BuyOrdersCount or PositionChangeTypes.SellOrdersCount or PositionChangeTypes.OrdersCount or PositionChangeTypes.TradesCount => typeof(int),
 			_ => type.IsObsolete() ? null : typeof(decimal),
 		};
-	}
-
-	/// <summary>
-	/// Convert <see cref="IOrderBookMessage"/> to <see cref="Level1ChangeMessage"/> value.
-	/// </summary>
-	/// <param name="message"><see cref="IOrderBookMessage"/> instance.</param>
-	/// <returns><see cref="Level1ChangeMessage"/> instance.</returns>
-	public static Level1ChangeMessage ToLevel1(this IOrderBookMessage message)
-	{
-		var b = message.GetBestBid();
-		var a = message.GetBestAsk();
-
-		var level1 = new Level1ChangeMessage
-		{
-			SecurityId = message.SecurityId,
-			ServerTime = message.ServerTime,
-		};
-
-		if (b != null)
-		{
-			var bestBid = b.Value;
-
-			level1.Add(Level1Fields.BestBidPrice, bestBid.Price);
-			level1.Add(Level1Fields.BestBidVolume, bestBid.Volume);
-		}
-
-		if (a != null)
-		{
-			var bestAsk = a.Value;
-
-			level1.Add(Level1Fields.BestAskPrice, bestAsk.Price);
-			level1.Add(Level1Fields.BestAskVolume, bestAsk.Volume);
-		}
-
-		return level1;
-	}
-
-	/// <summary>
-	/// Convert <see cref="CandleMessage"/> to <see cref="Level1ChangeMessage"/> value.
-	/// </summary>
-	/// <param name="message"><see cref="CandleMessage"/> instance.</param>
-	/// <returns><see cref="Level1ChangeMessage"/> instance.</returns>
-	public static Level1ChangeMessage ToLevel1(this CandleMessage message)
-	{
-		var level1 = new Level1ChangeMessage
-		{
-			SecurityId = message.SecurityId,
-			ServerTime = message.CloseTime == default ? message.OpenTime : message.CloseTime,
-		}
-		.Add(Level1Fields.OpenPrice, message.OpenPrice)
-		.Add(Level1Fields.HighPrice, message.HighPrice)
-		.Add(Level1Fields.LowPrice, message.LowPrice)
-		.Add(Level1Fields.ClosePrice, message.ClosePrice)
-		.TryAdd(Level1Fields.Volume, message.TotalVolume)
-		.TryAdd(Level1Fields.TradesCount, message.TotalTicks)
-		.TryAdd(Level1Fields.OpenInterest, message.OpenInterest, true);
-
-		return level1;
-	}
-
-	/// <summary>
-	/// Convert <see cref="ExecutionMessage"/> to <see cref="Level1ChangeMessage"/> value.
-	/// </summary>
-	/// <param name="message"><see cref="ExecutionMessage"/> instance.</param>
-	/// <returns><see cref="Level1ChangeMessage"/> instance.</returns>
-	public static Level1ChangeMessage ToLevel1(this ExecutionMessage message)
-	{
-		var level1 = new Level1ChangeMessage
-		{
-			SecurityId = message.SecurityId,
-			ServerTime = message.ServerTime,
-		}
-		.TryAdd(Level1Fields.LastTradeId, message.TradeId)
-		.TryAdd(Level1Fields.LastTradePrice, message.TradePrice)
-		.TryAdd(Level1Fields.LastTradeVolume, message.TradeVolume)
-		.TryAdd(Level1Fields.LastTradeUpDown, message.IsUpTick)
-		.TryAdd(Level1Fields.OpenInterest, message.OpenInterest, true)
-		.TryAdd(Level1Fields.LastTradeOrigin, message.OriginSide);
-
-		return level1;
-	}
-
-	/// <summary>
-	/// To build level1 from the order books.
-	/// </summary>
-	/// <param name="quotes">Order books.</param>
-	/// <returns>Level1.</returns>
-	public static IEnumerable<Level1ChangeMessage> ToLevel1(this IEnumerable<QuoteChangeMessage> quotes)
-	{
-		if (quotes is null)
-			throw new ArgumentNullException(nameof(quotes));
-
-		foreach (var quote in quotes)
-		{
-			var l1Msg = new Level1ChangeMessage
-			{
-				SecurityId = quote.SecurityId,
-				ServerTime = quote.ServerTime,
-				BuildFrom = quote.BuildFrom ?? DataType.MarketDepth,
-			};
-
-			if (quote.Bids.Length > 0)
-			{
-				l1Msg
-					.TryAdd(Level1Fields.BestBidPrice, quote.Bids[0].Price)
-					.TryAdd(Level1Fields.BestBidVolume, quote.Bids[0].Volume);
-			}
-
-			if (quote.Asks.Length > 0)
-			{
-				l1Msg
-					.TryAdd(Level1Fields.BestAskPrice, quote.Asks[0].Price)
-					.TryAdd(Level1Fields.BestAskVolume, quote.Asks[0].Volume);
-			}
-
-			yield return l1Msg;
-		}
 	}
 
 	/// <summary>
@@ -2926,7 +2515,7 @@ public static partial class Extensions
 
 		if (!criteria.PortfolioName.IsEmpty())
 		{
-			if (compareName && !!portfolio.PortfolioName.EqualsIgnoreCase(criteria.PortfolioName))
+			if (compareName && !portfolio.PortfolioName.EqualsIgnoreCase(criteria.PortfolioName))
 				return false;
 			else if (!compareName && !portfolio.PortfolioName.ContainsIgnoreCase(criteria.PortfolioName))
 				return false;
@@ -2961,7 +2550,7 @@ public static partial class Extensions
 
 		if (!criteria.PortfolioName.IsEmpty())
 		{
-			if (compareName && !!position.PortfolioName.EqualsIgnoreCase(criteria.PortfolioName))
+			if (compareName && !position.PortfolioName.EqualsIgnoreCase(criteria.PortfolioName))
 				return false;
 			else if (!compareName && !position.PortfolioName.ContainsIgnoreCase(criteria.PortfolioName))
 				return false;
@@ -2999,7 +2588,7 @@ public static partial class Extensions
 		if (criteria is null)
 			throw new ArgumentNullException(nameof(criteria));
 
-		return transaction.IsMatch(criteria, criteria.States.ToSet());
+		return transaction.IsMatch(criteria, criteria.States.ToHashSet());
 	}
 
 	/// <summary>
@@ -3021,6 +2610,9 @@ public static partial class Extensions
 			throw new ArgumentNullException(nameof(states));
 
 		if (criteria.SecurityId != default && criteria.SecurityId != transaction.SecurityId)
+			return false;
+
+		if (criteria.SecurityIds.Length > 0 && !criteria.SecurityIds.Contains(transaction.SecurityId))
 			return false;
 
 		if (states.Count > 0 && transaction.OrderState != null && !states.Contains(transaction.OrderState.Value))
@@ -3484,8 +3076,8 @@ public static partial class Extensions
 			SecurityId = depth.SecurityId,
 			ServerTime = depth.ServerTime,
 			BuildFrom = DataType.MarketDepth,
-			Bids = spreadQuotes.bids.Concat(bids),
-			Asks = spreadQuotes.asks.Concat(asks),
+			Bids = [.. spreadQuotes.bids.Concat(bids)],
+			Asks = [.. spreadQuotes.asks.Concat(asks)],
 		};
 	}
 
@@ -3503,9 +3095,11 @@ public static partial class Extensions
 		var val = (decimal)priceRange;
 		ValidatePriceRange(val);
 
+#pragma warning disable CS0618
 		// Limit can be casted to decimal, so check it extra
 		if (priceRange.Type is UnitTypes.Limit)
 			throw new ArgumentException(LocalizedStrings.UnsupportedType.Put(priceRange.Type), nameof(priceRange));
+#pragma warning restore CS0618
 
 		return val;
 	}
@@ -3532,38 +3126,25 @@ public static partial class Extensions
 		if (bidPrice == default || askPrice == default || bidPrice == askPrice)
 			return ([], []);
 
-		var bids = new List<QuoteChange>();
-		var asks = new List<QuoteChange>();
+		var prices = new List<decimal>();
 
-		var currentBidPrice = bidPrice.ShrinkPrice(priceStep, null, ShrinkRules.More);
-		var currentAskPrice = askPrice.ShrinkPrice(priceStep, null, ShrinkRules.Less);
-
-		while (currentBidPrice < currentAskPrice && (bids.Count + asks.Count) < maxDepth)
+		for (var price = bidPrice + priceRange; price < askPrice && prices.Count < maxDepth; price += priceRange)
 		{
-			var wasBid = currentBidPrice;
-			var wasAsk = currentAskPrice;
+			var p = price.ShrinkPrice(priceStep, null, ShrinkRules.Less);
 
-			currentBidPrice = (currentBidPrice + priceRange).ShrinkPrice(priceStep, null, ShrinkRules.Less);
+			if (p <= bidPrice || p >= askPrice)
+				continue;
 
-			if (wasBid > currentBidPrice)
-				break;
-
-			if (currentBidPrice > bidPrice && currentBidPrice < askPrice)
-				bids.Add(new() { Price = currentBidPrice });
-
-			currentAskPrice = (currentAskPrice - priceRange).ShrinkPrice(priceStep, null, ShrinkRules.More);
-
-			if (wasAsk < currentAskPrice)
-				break;
-
-			if (currentAskPrice > bidPrice && currentAskPrice < askPrice)
-				asks.Insert(0, new() { Price = currentAskPrice });
-
-			if (wasBid == currentBidPrice && wasAsk == currentAskPrice)
-				break;
+			if (prices.Count == 0 || prices[^1] != p)
+				prices.Add(p);
 		}
 
-		return (bids.ToArray(), asks.ToArray());
+		var bidCount = (prices.Count + 1) / 2;
+
+		return (
+			[.. prices.Take(bidCount).Reverse().Select(p => new QuoteChange { Price = p })],
+			[.. prices.Skip(bidCount).Select(p => new QuoteChange { Price = p })]
+		);
 	}
 
 	/// <summary>
@@ -4113,6 +3694,11 @@ public static partial class Extensions
 		if (execMsg is null)
 			throw new ArgumentNullException(nameof(execMsg));
 
+		// The result is an order to place, and an order with no side cannot be placed. Refusing here
+		// names the message that lacks one, rather than sending a buy nobody asked for.
+		if (execMsg.Side is not Sides side)
+			throw new ArgumentException(LocalizedStrings.OrderSideNotSpecified, nameof(execMsg));
+
 		return new OrderRegisterMessage
 		{
 			SecurityId = execMsg.SecurityId,
@@ -4124,7 +3710,7 @@ public static partial class Extensions
 			ClientCode = execMsg.ClientCode,
 			BrokerCode = execMsg.BrokerCode,
 			Comment = execMsg.Comment,
-			Side = execMsg.Side,
+			Side = side,
 			TimeInForce = execMsg.TimeInForce,
 			TillDate = execMsg.ExpiryDate,
 			VisibleVolume = execMsg.VisibleVolume,
@@ -4331,6 +3917,36 @@ public static partial class Extensions
 			throw new ArgumentNullException(nameof(security));
 
 		return security.BasketCode is "WI" or "EI";
+	}
+
+	/// <summary>
+	/// The name traders give a time frame: m1, h1, d1, w1 for a week, mn1 for a month of thirty days and y1 for a year
+	/// of 365 days.
+	/// </summary>
+	/// <param name="timeFrame">Time frame.</param>
+	/// <returns>The name, or <see langword="null"/> for a time frame that has none, such as a part of a second.</returns>
+	public static string ToTimeFrameName(this TimeSpan timeFrame)
+	{
+		if (timeFrame <= TimeSpan.Zero)
+			return null;
+
+		if (timeFrame.Ticks % TimeSpan.TicksPerDay == 0)
+		{
+			var days = (long)timeFrame.TotalDays;
+
+			return days % 365 == 0 ? $"y{days / 365}" : days % 30 == 0 ? $"mn{days / 30}" : days % 7 == 0 ? $"w{days / 7}" : $"d{days}";
+		}
+
+		if (timeFrame.Ticks % TimeSpan.TicksPerHour == 0)
+			return $"h{(long)timeFrame.TotalHours}";
+
+		if (timeFrame.Ticks % TimeSpan.TicksPerMinute == 0)
+			return $"m{(long)timeFrame.TotalMinutes}";
+
+		if (timeFrame.Ticks % TimeSpan.TicksPerSecond == 0)
+			return $"s{(long)timeFrame.TotalSeconds}";
+
+		return null;
 	}
 
 	/// <summary>
@@ -4691,7 +4307,7 @@ public static partial class Extensions
 	/// <param name="state">Order state.</param>
 	/// <returns>Check result.</returns>
 	public static bool IsFinal(this OrderStates state)
-		=> state is OrderStates.Done or OrderStates.Failed;
+		=> StateValidator.IsTerminal(state);
 
 	/// <summary>
 	/// Extract <see cref="TimeInForce"/> from bits flag.
@@ -4796,6 +4412,27 @@ public static partial class Extensions
 			var lastDay = new DateTime(exchangeTime.Year, exchangeTime.Month, month.DaysInMonth());
 			bounds = new(month, lastDay.EndOfDay());
 		}
+		else if (timeFrame.Ticks > TimeSpan.TicksPerDay && timeFrame.Ticks % TimeSpan.TicksPerDay == 0)
+		{
+			var days = timeFrame.Days;
+
+			// Counted from one fixed day, so a candle is the same whichever day the data starts on.
+			var offset = (exchangeTime.Date - TimeHelper.GregorianStart).Days % days;
+
+			if (offset < 0)
+				offset += days;
+
+			var firstDay = exchangeTime.Date.AddDays(-offset);
+			var lastDay = firstDay.AddDays(days - 1);
+
+			var firstPeriod = time.GetPeriod(firstDay);
+			var lastPeriod = time.GetPeriod(lastDay);
+
+			var min = firstDay + (firstPeriod != null && firstPeriod.Times.Count > 0 ? firstPeriod.Times[0].Min : TimeSpan.Zero);
+			var max = lastPeriod != null && lastPeriod.Times.Count > 0 ? lastDay + lastPeriod.Times[^1].Max : firstDay.AddDays(days);
+
+			bounds = new(min, max);
+		}
 		else
 		{
 			var period = time.GetPeriod(exchangeTime);
@@ -4816,6 +4453,9 @@ public static partial class Extensions
 				var last = period.Times.LastOrDefault(t => tempEndTime > t.Min);
 				stopTime = last == null ? TimeSpan.MaxValue : last.Max;
 			}
+			// without a session the day ends the last candle at midnight, where the next day's first one opens
+			else if (timeFrame.Ticks < TimeSpan.TicksPerDay)
+				stopTime = TimeSpan.FromDays(1);
 			else
 				stopTime = TimeSpan.MaxValue;
 
@@ -4833,7 +4473,37 @@ public static partial class Extensions
 			bounds = new(min, max);
 		}
 
-		return new(bounds.Min.ToUniversalTime(), bounds.Max.ToUniversalTime());
+		return new(bounds.Min.ApplyTimeZone(timeZone).UtcDateTime, bounds.Max.ApplyTimeZone(timeZone).UtcDateTime);
+	}
+
+	/// <summary>
+	/// To get the open time of the candle that is the specified number of candles away from the candle that opens at the specified time.
+	/// </summary>
+	/// <param name="timeFrame">The time frame.</param>
+	/// <param name="openTime">The open time of a candle, as <see cref="GetCandleBounds(TimeSpan, DateTime, TimeZoneInfo, WorkingTime)"/> gives it.</param>
+	/// <param name="shift">How many candles away: later ones for a positive value, earlier ones for a negative one.</param>
+	/// <param name="timeZone">Information about the time zone where the exchange is located.</param>
+	/// <param name="time">The information about the exchange working pattern.</param>
+	/// <returns>The open time of that candle.</returns>
+	public static DateTime ShiftCandleOpenTime(this TimeSpan timeFrame, DateTime openTime, long shift, TimeZoneInfo timeZone, WorkingTime time)
+	{
+		if (timeFrame <= TimeSpan.Zero)
+			throw new ArgumentOutOfRangeException(nameof(timeFrame), timeFrame, LocalizedStrings.InvalidValue);
+
+		// candles of a time frame that divides a day, and weekly ones, lie end to end
+		if (timeFrame.Ticks == _weekTf || TimeSpan.TicksPerDay % timeFrame.Ticks == 0)
+			return openTime + TimeSpan.FromTicks(timeFrame.Ticks * shift);
+
+		// a month holds 28 to 31 days, so a month and a day after its start is in the next one, whichever it is
+		var step = timeFrame.Ticks == TimeHelper.TicksPerMonth ? timeFrame + TimeSpan.FromDays(1) : timeFrame;
+
+		for (; shift > 0; shift--)
+			openTime = timeFrame.GetCandleBounds(openTime + step, timeZone, time).Min;
+
+		for (; shift < 0; shift++)
+			openTime = timeFrame.GetCandleBounds(openTime.AddTicks(-1), timeZone, time).Min;
+
+		return openTime;
 	}
 
 	private static readonly WorkingTime _allRange = new();
@@ -4894,10 +4564,11 @@ public static partial class Extensions
 		if (period == null)
 			return 0;
 
-		return period.Times
-					.Select(fromToRange.Intersect)
-					.WhereNotNull()
-					.Sum(intersection => intersection.Length.Ticks / timeFrame.Ticks);
+		return period
+			.Times
+			.Select(fromToRange.Intersect)
+			.WhereNotNull()
+			.Sum(intersection => intersection.Length.Ticks / timeFrame.Ticks);
 	}
 
 	/// <summary>
@@ -4907,20 +4578,33 @@ public static partial class Extensions
 	/// <param name="code">Security code.</param>
 	/// <param name="type">Security type.</param>
 	/// <returns>The got instrument. If there is no instrument by given criteria, <see langword="null" /> is returned.</returns>
+	[Obsolete("Use LookupByCodeAsync method.")]
 	public static IEnumerable<SecurityMessage> LookupByCode(this ISecurityMessageProvider provider, string code, SecurityTypes? type = null)
+		=> provider.LookupByCodeAsync(code, type).ToBlockingEnumerable();
+
+	/// <summary>
+	/// To get the instrument by the instrument code.
+	/// </summary>
+	/// <param name="provider">The provider of information about instruments.</param>
+	/// <param name="code">Security code.</param>
+	/// <param name="type">Security type.</param>
+	/// <returns>The got instrument. If there is no instrument by given criteria, <see langword="null" /> is returned.</returns>
+	public static IAsyncEnumerable<SecurityMessage> LookupByCodeAsync(this ISecurityMessageProvider provider, string code, SecurityTypes? type)
 	{
 		if (provider is null)
 			throw new ArgumentNullException(nameof(provider));
 
 		return code.IsEmpty() && type == null
-			? provider.LookupMessages(LookupAllCriteriaMessage)
-			: provider.LookupMessages(new() { SecurityId = new() { SecurityCode = code }, SecurityType = type });
+			? provider.LookupMessagesAsync(LookupAllCriteriaMessage)
+			: provider.LookupMessagesAsync(new() { SecurityId = new() { SecurityCode = code }, SecurityType = type });
 	}
 
 	/// <summary>
-	/// get icon uri
+	/// The drawing under a key, as the <c>pack://</c> address WPF resolves.
 	/// </summary>
-	public static Uri MakeVectorIconUri(this string key) => new($"pack://application:,,,/StockSharp.Xaml;component/IconsSvg/{key}.svg");
+	/// <param name="key">Icon key.</param>
+	/// <returns>Icon url.</returns>
+	public static Uri MakeVectorIconUri(this string key) => new($"pack://application:,,,{VectorIconPath(key)}");
 
 	/// <summary>
 	/// Try get <see cref="VectorIconAttribute.Icon"/> path.
@@ -4928,14 +4612,7 @@ public static partial class Extensions
 	/// <param name="type">Component type with applied <see cref="VectorIconAttribute"/>.</param>
 	/// <returns>Icon url.</returns>
 	public static Uri TryGetVectorIcon(this Type type)
-	{
-		var attr = type.GetAttribute<VectorIconAttribute>();
-
-		if (attr is null)
-			return null;
-
-		return MakeVectorIconUri(attr.Icon);
-	}
+		=> type.VectorIcon(MakeVectorIconUri);
 
 	/// <summary>
 	///
@@ -4944,6 +4621,29 @@ public static partial class Extensions
 	/// <returns>Icon url.</returns>
 	public static Uri TryGetIconUrl(this Type type)
 		=> type.GetIconUrl() ?? type.TryGetVectorIcon();
+
+	/// <summary>
+	/// The drawing under a key, as a path relative to the assembly that carries it - the form a logo
+	/// attribute uses, which every platform resolves.
+	/// </summary>
+	/// <param name="key">Icon key.</param>
+	/// <returns>Icon path.</returns>
+	public static Uri MakeVectorIconPath(this string key)
+		=> new(VectorIconPath(key), UriKind.Relative);
+
+	/// <summary>
+	/// The icon a type names - a logo or a drawing - as a path every platform resolves.
+	/// </summary>
+	/// <param name="type">Component type.</param>
+	/// <returns>Icon path, or <see langword="null"/> when the type names none.</returns>
+	public static Uri TryGetIconPath(this Type type)
+		=> type.GetIconUrl() ?? type.VectorIcon(MakeVectorIconPath);
+
+	private static string VectorIconPath(string key)
+		=> $"/StockSharp.Xaml;component/IconsSvg/{key}.svg";
+
+	private static Uri VectorIcon(this Type type, Func<string, Uri> address)
+		=> type.GetAttribute<VectorIconAttribute>() is { } attr ? address(attr.Icon) : null;
 
 	/// <summary>
 	/// Get typed <see cref="CommandMessage.ObjectId"/>.
@@ -4979,10 +4679,8 @@ public static partial class Extensions
 	/// <param name="board">Board info.</param>
 	/// <param name="time">The passed time to be checked.</param>
 	/// <returns><see langword="true" />, if time is traded, otherwise, not traded.</returns>
-	public static bool IsTradeTime(this BoardMessage board, DateTime time)
-	{
-		return board.IsTradeTime(time, out _, out _);
-	}
+	public static bool IsWorkingTime(this BoardMessage board, DateTime time)
+		=> board.IsWorkingTime(time, out _, out _);
 
 	/// <summary>
 	/// To check, whether the time is traded (has the session started, ended, is there a clearing).
@@ -4992,43 +4690,8 @@ public static partial class Extensions
 	/// <param name="isWorkingDay"><see langword="true" />, if the date is traded, otherwise, is not traded.</param>
 	/// <param name="period">Current working time period.</param>
 	/// <returns><see langword="true" />, if time is traded, otherwise, not traded.</returns>
-	public static bool IsTradeTime(this BoardMessage board, DateTime time, out bool? isWorkingDay, out WorkingTimePeriod period)
-	{
-		if (board is null)
-			throw new ArgumentNullException(nameof(board));
-
-		return board.WorkingTime.IsTradeTime(time, out isWorkingDay, out period);
-	}
-
-	/// <summary>
-	/// To check, whether the time is traded (has the session started, ended, is there a clearing).
-	/// </summary>
-	/// <param name="workingTime">Board working hours.</param>
-	/// <param name="time">The passed time to be checked.</param>
-	/// <param name="isWorkingDay"><see langword="true" />, if the date is traded, otherwise, is not traded.</param>
-	/// <param name="period">Current working time period.</param>
-	/// <returns><see langword="true" />, if time is traded, otherwise, not traded.</returns>
-	public static bool IsTradeTime(this WorkingTime workingTime, DateTime time, out bool? isWorkingDay, out WorkingTimePeriod period)
-	{
-		if (workingTime is null)
-			throw new ArgumentNullException(nameof(workingTime));
-
-		period = null;
-		isWorkingDay = null;
-
-		if (!workingTime.IsEnabled)
-			return true;
-
-		isWorkingDay = workingTime.IsTradeDate(time);
-
-		if (isWorkingDay == false)
-			return false;
-
-		period = workingTime.GetPeriod(time);
-
-		var tod = time.TimeOfDay;
-		return period == null || period.Times.IsEmpty() || period.Times.Any(r => r.Contains(tod));
-	}
+	public static bool IsWorkingTime(this BoardMessage board, DateTime time, out bool? isWorkingDay, out WorkingTimePeriod period)
+		=> board.CheckOnNull(nameof(board)).WorkingTime.IsWorkingTime(time, out isWorkingDay, out period);
 
 	/// <summary>
 	/// To check, whether date is traded.
@@ -5037,32 +4700,8 @@ public static partial class Extensions
 	/// <param name="date">The passed date to be checked.</param>
 	/// <param name="checkHolidays">Whether to check the passed date for a weekday (Saturday and Sunday are days off, returned value for them is <see langword="false" />).</param>
 	/// <returns><see langword="true" />, if the date is traded, otherwise, is not traded.</returns>
-	public static bool IsTradeDate(this BoardMessage board, DateTime date, bool checkHolidays = false)
-		=> IsTradeDate(board.WorkingTime, date, checkHolidays);
-
-	/// <summary>
-	/// To check, whether date is traded.
-	/// </summary>
-	/// <param name="workingTime">Board working hours.</param>
-	/// <param name="date">The passed date to be checked.</param>
-	/// <param name="checkHolidays">Whether to check the passed date for a weekday (Saturday and Sunday are days off, returned value for them is <see langword="false" />).</param>
-	/// <returns><see langword="true" />, if the date is traded, otherwise, is not traded.</returns>
-	public static bool IsTradeDate(this WorkingTime workingTime, DateTime date, bool checkHolidays = false)
-	{
-		var period = workingTime.GetPeriod(date);
-
-		if ((period == null || period.Times.Count == 0) && workingTime.SpecialWorkingDays.Length == 0 && workingTime.SpecialHolidays.Length == 0)
-			return true;
-
-		bool isWorkingDay;
-
-		if (checkHolidays && (date.DayOfWeek == DayOfWeek.Saturday || date.DayOfWeek == DayOfWeek.Sunday))
-			isWorkingDay = workingTime.SpecialWorkingDays.Contains(date.Date);
-		else
-			isWorkingDay = !workingTime.SpecialHolidays.Contains(date.Date);
-
-		return isWorkingDay;
-	}
+	public static bool IsWorkingDate(this BoardMessage board, DateTime date, bool checkHolidays = false)
+		=> board.CheckOnNull(nameof(board)).WorkingTime.IsWorkingDate(date, checkHolidays);
 
 	/// <summary>
 	/// Get last trade date.
@@ -5076,7 +4715,7 @@ public static partial class Extensions
 		if (board == null)
 			throw new ArgumentNullException(nameof(board));
 
-		while (!board.IsTradeDate(date, checkHolidays))
+		while (!board.IsWorkingDate(date, checkHolidays))
 			date = date.AddDays(-1);
 
 		return date;
@@ -5101,13 +4740,13 @@ public static partial class Extensions
 			if (n > 0)
 			{
 				date = date.AddDays(1);
-				if (board.IsTradeDate(date, checkHolidays)) n--;
+				if (board.IsWorkingDate(date, checkHolidays)) n--;
 			}
 			//if need to Subtract
 			if (n < 0)
 			{
 				date = date.AddDays(-1);
-				if (board.IsTradeDate(date, checkHolidays)) n++;
+				if (board.IsWorkingDate(date, checkHolidays)) n++;
 			}
 		}
 
@@ -5129,6 +4768,9 @@ public static partial class Extensions
 		if (msg is null)
 			throw new ArgumentNullException(nameof(msg));
 
+		if (msg.Skip is not null)
+			set = set.Skip((int)msg.Skip.Value);
+
 		if (msg.Count is not null)
 			set = set.Take((int)msg.Count.Value);
 
@@ -5149,223 +4791,6 @@ public static partial class Extensions
 			throw new ArgumentNullException(nameof(messages));
 
 		return messages.Where(trade => trade.ServerTime >= from && trade.ServerTime < to);
-	}
-
-	private sealed class OrderLogTickEnumerable : SimpleEnumerable<ExecutionMessage>//, IEnumerableEx<ExecutionMessage>
-	{
-		private sealed class OrderLogTickEnumerator : IEnumerator<ExecutionMessage>
-		{
-			private readonly IEnumerator<ExecutionMessage> _itemsEnumerator;
-
-			private readonly HashSet<long> _tradesByNum = [];
-			private readonly HashSet<string> _tradesByString = new(StringComparer.InvariantCultureIgnoreCase);
-
-			public OrderLogTickEnumerator(IEnumerable<ExecutionMessage> items)
-			{
-				if (items == null)
-					throw new ArgumentNullException(nameof(items));
-
-				_itemsEnumerator = items.GetEnumerator();
-			}
-
-			public ExecutionMessage Current { get; private set; }
-
-			bool IEnumerator.MoveNext()
-			{
-				while (_itemsEnumerator.MoveNext())
-				{
-					var currItem = _itemsEnumerator.Current;
-
-					if (currItem.TradeId != null)
-					{
-						if (TryProcess(currItem.TradeId.Value, _tradesByNum, currItem))
-							return true;
-					}
-					else if (!currItem.TradeStringId.IsEmpty())
-					{
-						if (TryProcess(currItem.TradeStringId, _tradesByString, currItem))
-							return true;
-					}
-				}
-
-				Current = null;
-				return false;
-			}
-
-			private bool TryProcess<T>(T tradeId, HashSet<T> trades, ExecutionMessage currItem)
-			{
-				if (!trades.Add(tradeId))
-					return false;
-
-				trades.Remove(tradeId);
-				Current = currItem.ToTick();
-				return true;
-			}
-
-			void IEnumerator.Reset()
-			{
-				_itemsEnumerator.Reset();
-
-				_tradesByNum.Clear();
-				_tradesByString.Clear();
-
-				Current = null;
-			}
-
-			object IEnumerator.Current => Current;
-
-			void IDisposable.Dispose()
-			{
-				Current = null;
-				_itemsEnumerator.Dispose();
-
-				GC.SuppressFinalize(this);
-			}
-		}
-
-		//private readonly IEnumerable<ExecutionMessage> _items;
-
-		public OrderLogTickEnumerable(IEnumerable<ExecutionMessage> items)
-			: base(() => new OrderLogTickEnumerator(items))
-		{
-			if (items == null)
-				throw new ArgumentNullException(nameof(items));
-
-			//_items = items;
-		}
-
-		//int IEnumerableEx.Count => _items.Count;
-	}
-
-	/// <summary>
-	/// To tick trade from the order log.
-	/// </summary>
-	/// <param name="item">Order log item.</param>
-	/// <returns>Tick trade.</returns>
-	public static ExecutionMessage ToTick(this ExecutionMessage item)
-	{
-		if (item == null)
-			throw new ArgumentNullException(nameof(item));
-
-		if (item.DataType != DataType.OrderLog)
-			throw new ArgumentException(nameof(item));
-
-		return new ExecutionMessage
-		{
-			DataTypeEx = DataType.Ticks,
-			SecurityId = item.SecurityId,
-			TradeId = item.TradeId,
-			TradeStringId = item.TradeStringId,
-			TradePrice = item.TradePrice,
-			TradeStatus = item.TradeStatus,
-			TradeVolume = item.OrderVolume,
-			ServerTime = item.ServerTime,
-			LocalTime = item.LocalTime,
-			IsSystem = item.IsSystem,
-			OpenInterest = item.OpenInterest,
-			OriginSide = item.OriginSide,
-			//OriginSide = prevItem.Item2 == Sides.Buy
-			//	? (prevItem.Item1 > item.OrderId ? Sides.Buy : Sides.Sell)
-			//	: (prevItem.Item1 > item.OrderId ? Sides.Sell : Sides.Buy),
-			BuildFrom = DataType.OrderLog,
-		};
-	}
-
-	/// <summary>
-	/// To build tick trades from the orders log.
-	/// </summary>
-	/// <param name="items">Orders log lines.</param>
-	/// <returns>Tick trades.</returns>
-	public static IEnumerable<ExecutionMessage> ToTicks(this IEnumerable<ExecutionMessage> items)
-	{
-		return new OrderLogTickEnumerable(items);
-	}
-
-	private sealed class TickLevel1Enumerable : SimpleEnumerable<Level1ChangeMessage>
-	{
-		private sealed class TickLevel1Enumerator : IEnumerator<Level1ChangeMessage>
-		{
-			private readonly IEnumerator<ExecutionMessage> _itemsEnumerator;
-
-			public TickLevel1Enumerator(IEnumerable<ExecutionMessage> items)
-			{
-				if (items is null)
-					throw new ArgumentNullException(nameof(items));
-
-				_itemsEnumerator = items.GetEnumerator();
-			}
-
-			public Level1ChangeMessage Current { get; private set; }
-
-			bool IEnumerator.MoveNext()
-			{
-				while (_itemsEnumerator.MoveNext())
-				{
-					var tick = _itemsEnumerator.Current;
-
-					var l1Msg = new Level1ChangeMessage
-					{
-						SecurityId = tick.SecurityId,
-						ServerTime = tick.ServerTime,
-						LocalTime = tick.LocalTime,
-					}
-					.TryAdd(Level1Fields.LastTradeId, tick.TradeId)
-					.TryAdd(Level1Fields.LastTradeStringId, tick.TradeStringId)
-					.TryAdd(Level1Fields.LastTradePrice, tick.TradePrice)
-					.TryAdd(Level1Fields.LastTradeVolume, tick.TradeVolume)
-					.TryAdd(Level1Fields.LastTradeUpDown, tick.IsUpTick)
-					.TryAdd(Level1Fields.LastTradeOrigin, tick.OriginSide)
-					;
-
-					if (!l1Msg.HasChanges())
-						continue;
-
-					Current = l1Msg;
-					return true;
-				}
-
-				Current = null;
-				return false;
-			}
-
-			void IEnumerator.Reset()
-			{
-				_itemsEnumerator.Reset();
-				Current = null;
-			}
-
-			object IEnumerator.Current => Current;
-
-			void IDisposable.Dispose()
-			{
-				Current = null;
-				_itemsEnumerator.Dispose();
-
-				GC.SuppressFinalize(this);
-			}
-		}
-
-		public TickLevel1Enumerable(IEnumerable<ExecutionMessage> items)
-			: base(() => new TickLevel1Enumerator(items))
-		{
-			if (items is null)
-				throw new ArgumentNullException(nameof(items));
-		}
-	}
-
-	/// <summary>
-	/// To build level1 from the orders log.
-	/// </summary>
-	/// <param name="items">Orders log lines.</param>
-	/// <param name="builder">Order log to market depth builder.</param>
-	/// <param name="interval">The interval of the order book generation. The default is <see cref="TimeSpan.Zero"/>, which means order books generation at each new item of orders log.</param>
-	/// <returns>Tick trades.</returns>
-	public static IEnumerable<Level1ChangeMessage> ToLevel1(this IEnumerable<ExecutionMessage> items, IOrderLogMarketDepthBuilder builder, TimeSpan interval = default)
-	{
-		if (builder == null)
-			return new TickLevel1Enumerable(items);
-		else
-			return items.ToOrderBooks(builder, interval, 1).BuildIfNeed().ToLevel1();
 	}
 
 	/// <summary>
@@ -5393,52 +4818,6 @@ public static partial class Extensions
 			}
 			else
 				yield return book;
-		}
-	}
-
-	/// <summary>
-	/// Build market depths from order log.
-	/// </summary>
-	/// <param name="items">Orders log lines.</param>
-	/// <param name="builder">Order log to market depth builder.</param>
-	/// <param name="interval">The interval of the order book generation. The default is <see cref="TimeSpan.Zero"/>, which means order books generation at each new item of orders log.</param>
-	/// <param name="maxDepth">The maximal depth of order book. The default is <see cref="Int32.MaxValue"/>, which means endless depth.</param>
-	/// <returns>Market depths.</returns>
-	public static IEnumerable<QuoteChangeMessage> ToOrderBooks(this IEnumerable<ExecutionMessage> items, IOrderLogMarketDepthBuilder builder, TimeSpan interval = default, int maxDepth = int.MaxValue)
-	{
-		var snapshotSent = false;
-		var prevTime = default(DateTime?);
-
-		foreach (var item in items)
-		{
-			if (!snapshotSent)
-			{
-				yield return builder.GetSnapshot(item.ServerTime);
-				snapshotSent = true;
-			}
-
-			var depth = builder.Update(item);
-			if (depth is null)
-				continue;
-
-			if (prevTime != null && (depth.ServerTime - prevTime.Value) < interval)
-				continue;
-
-			if (maxDepth < int.MaxValue)
-			{
-				depth = builder.GetSnapshot(item.ServerTime); // cannot trim incremental book
-
-				depth.Bids = [.. depth.Bids.Take(maxDepth)];
-				depth.Asks = [.. depth.Asks.Take(maxDepth)];
-			}
-			else if (interval != default)
-			{
-				depth = builder.GetSnapshot(item.ServerTime); // cannot return incrementals if interval is set
-			}
-
-			yield return depth;
-
-			prevTime = depth.ServerTime;
 		}
 	}
 
@@ -5544,6 +4923,9 @@ public static partial class Extensions
 				if (execMsg.AveragePrice != null)
 					snapshot.AveragePrice = execMsg.AveragePrice;
 
+				if (execMsg.MarketPrice != null)
+					snapshot.MarketPrice = execMsg.MarketPrice;
+
 				if (execMsg.Latency != null)
 					snapshot.Latency = execMsg.Latency;
 			}
@@ -5583,7 +4965,7 @@ public static partial class Extensions
 	/// <param name="currState">Current state.</param>
 	/// <param name="newState">New state.</param>
 	public static bool ValidateChannelState(this ChannelStates currState, ChannelStates newState)
-		=> _channelStateValidator[currState, newState];
+		=> StateValidator.IsValid(currState, newState);
 
 	/// <summary>
 	/// Check the possibility <see cref="OrderStates"/> change.
@@ -5592,16 +4974,10 @@ public static partial class Extensions
 	/// <param name="newState">New state.</param>
 	/// <param name="transactionId">Transaction id.</param>
 	/// <param name="logs">Logs.</param>
+	/// <param name="throwOnInvalid">Throw exception on invalid transition.</param>
 	/// <returns>Check result.</returns>
-	public static bool VerifyOrderState(this OrderStates? currState, OrderStates newState, long transactionId, ILogReceiver logs)
-	{
-		var isInvalid = currState is not null && currState != newState && !_orderStateValidator[currState.Value, newState];
-
-		if (isInvalid)
-			logs?.AddWarningLog($"Order {transactionId} invalid state change: {currState} -> {newState}");
-
-		return !isInvalid;
-	}
+	public static bool VerifyOrderState(this OrderStates? currState, OrderStates newState, long transactionId, ILogReceiver logs, bool throwOnInvalid = false)
+		=> StateValidator.Validate(currState, newState, transactionId, logs, throwOnInvalid);
 
 	/// <summary>
 	/// Determines the value is set.
@@ -5719,6 +5095,7 @@ public static partial class Extensions
 	/// <param name="provider"><see cref="ISecurityMessageProvider"/></param>
 	/// <param name="id">Security ID.</param>
 	/// <returns>The got instrument. If there is no instrument by given criteria, <see langword="null" /> is returned.</returns>
+	[Obsolete("Use LookupMessageByIdAsync method.")]
 	public static SecurityMessage LookupMessageById(this ISecurityMessageProvider provider, SecurityId id)
 	{
 		if (provider is null)
@@ -5733,11 +5110,54 @@ public static partial class Extensions
 	/// <param name="provider"><see cref="ISecurityMessageProvider"/></param>
 	/// <param name="criteria">Message security lookup for specified criteria.</param>
 	/// <returns>Found instruments.</returns>
+	[Obsolete("Use LookupMessagesAsync method.")]
 	public static IEnumerable<SecurityMessage> LookupMessages(this ISecurityMessageProvider provider, SecurityLookupMessage criteria)
-	{
-		if (provider is null)
-			throw new ArgumentNullException(nameof(provider));
+		=> provider.CheckOnNull(nameof(provider)).LookupMessagesAsync(criteria).ToBlockingEnumerable();
 
-		return AsyncHelper.Run(() => provider.LookupMessagesAsync(criteria, default).ToArrayAsync2(default));
+	/// <summary>
+	/// Default <see cref="IFileSystem"/>.
+	/// </summary>
+	public static readonly IFileSystem DefaultFileSystem = LocalFileSystem.Instance;
+
+	/// <summary>
+	/// Get processor type.
+	/// </summary>
+	/// <param name="provider"><see cref="IBasketSecurityProcessorProvider"/></param>
+	/// <param name="basketCode">Basket security type.</param>
+	/// <returns>Processor type.</returns>
+	public static Type GetProcessorType(this IBasketSecurityProcessorProvider provider, string basketCode)
+	{
+		if (!provider.CheckOnNull(nameof(provider)).TryGetProcessorType(basketCode, out var type))
+			throw new ArgumentException(LocalizedStrings.UnknownType.Put(basketCode), nameof(basketCode));
+
+		return type;
+	}
+
+	/// <summary>
+	/// Get security type.
+	/// </summary>
+	/// <param name="provider"><see cref="IBasketSecurityProcessorProvider"/></param>
+	/// <param name="basketCode">Basket security type.</param>
+	/// <returns>Security type.</returns>
+	public static Type GetSecurityType(this IBasketSecurityProcessorProvider provider, string basketCode)
+	{
+		if (!provider.CheckOnNull(nameof(provider)).TryGetSecurityType(basketCode, out var type))
+			throw new ArgumentException(LocalizedStrings.UnknownType.Put(basketCode), nameof(basketCode));
+
+		return type;
+	}
+
+	/// <summary>
+	/// Create and run <see cref="ChannelExecutor"/>.
+	/// </summary>
+	/// <param name="interval">The time interval between processing of messages.</param>
+	/// <param name="errorHandler">Error handler.</param>
+	/// <param name="token"><see cref="CancellationToken"/></param>
+	/// <returns><see cref="ChannelExecutor"/></returns>
+	public static ChannelExecutor CreateExecutorAndRun(this TimeSpan interval, Action<Exception> errorHandler, CancellationToken token = default)
+	{
+		var executor = new ChannelExecutor(errorHandler, interval);
+		_ = executor.RunAsync(token);
+		return executor;
 	}
 }

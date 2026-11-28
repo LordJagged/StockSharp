@@ -40,6 +40,9 @@ public class RiskCommissionRule : RiskRule
 	/// <inheritdoc />
 	public override bool ProcessMessage(Message message)
 	{
+		if (Commission == 0)
+			return false; // No limit when Commission is 0
+
 		if (message.Type != MessageTypes.PositionChange)
 			return false;
 
@@ -54,24 +57,24 @@ public class RiskCommissionRule : RiskRule
 			return false;
 
 		// Handle both positive (upper bound) and negative (lower bound) commission limits
-		if (Commission >= 0)
+		if (Commission > 0)
 			return currValue >= Commission;
 		else
 			return currValue <= Commission;
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(Commission), Commission);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		Commission = storage.GetValue<decimal>(nameof(Commission));
 	}

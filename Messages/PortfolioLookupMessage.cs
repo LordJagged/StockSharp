@@ -5,7 +5,7 @@ namespace StockSharp.Messages;
 /// </summary>
 [DataContract]
 [Serializable]
-public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessage, IStrategyIdMessage, ISubscriptionMessage
+public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessage, IStrategyIdMessage, ISubscriptionMessage, ISecurityIdsMessage
 {
 	/// <summary>
 	/// Initializes a new instance of the <see cref="PortfolioLookupMessage"/>.
@@ -27,6 +27,19 @@ public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessa
 	/// <inheritdoc />
 	[DataMember]
 	public bool IsSubscribe { get; set; }
+
+	/// <summary>
+	/// Request incremental updates instead of full snapshots.
+	/// </summary>
+	[DataMember]
+	public bool IsIncremental { get; set; }
+
+	/// <summary>
+	/// User identifier for filtering data.
+	/// If set, data is filtered by this user instead of the session.
+	/// </summary>
+	[DataMember]
+	public string UserId { get; set; }
 
 	/// <inheritdoc />
 	[DataMember]
@@ -75,10 +88,23 @@ public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessa
 	[TypeConverter(typeof(StringToSecurityIdTypeConverter))]
 	public SecurityId? SecurityId { get; set; }
 
+	private SecurityId[] _securityIds = [];
+
+	/// <summary>
+	/// Security identifiers for filtering.
+	/// </summary>
+	[DataMember]
+	public SecurityId[] SecurityIds
+	{
+		get => _securityIds;
+		set => _securityIds = value ?? throw new ArgumentNullException(nameof(value));
+	}
+
 	bool ISubscriptionMessage.FilterEnabled
 		=>
 		!PortfolioName.IsEmpty() || Currency != null ||
-		!BoardCode.IsEmpty() || !ClientCode.IsEmpty();
+		!BoardCode.IsEmpty() || !ClientCode.IsEmpty() ||
+		SecurityId != null || SecurityIds.Length != 0;
 
 	bool ISubscriptionMessage.SpecificItemRequest => false;
 
@@ -106,11 +132,14 @@ public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessa
 		destination.StrategyId = StrategyId;
 		destination.Side = Side;
 		destination.IsSubscribe = IsSubscribe;
+		destination.IsIncremental = IsIncremental;
+		destination.UserId = UserId;
 		destination.From = From;
 		destination.To = To;
 		destination.Skip = Skip;
 		destination.Count = Count;
 		destination.FillGaps = FillGaps;
+		destination.SecurityIds = [.. SecurityIds];
 	}
 
 	/// <inheritdoc />
@@ -123,6 +152,12 @@ public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessa
 
 		if (!IsSubscribe)
 			str += $",IsSubscribe={IsSubscribe}";
+
+		if (IsIncremental)
+			str += ",IsIncremental=True";
+
+		if (!UserId.IsEmpty())
+			str += $",UserId={UserId}";
 
 		if (SecurityId != null)
 			str += $",Sec={SecurityId}";
@@ -147,6 +182,9 @@ public class PortfolioLookupMessage : PortfolioMessage, INullableSecurityIdMessa
 
 		if (FillGaps != default)
 			str += $",Gaps={FillGaps}";
+
+		if (SecurityIds.Length > 0)
+			str += $",SecurityIds={SecurityIds.Select(id => id.ToString()).JoinComma()}";
 
 		return str;
 	}

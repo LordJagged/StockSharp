@@ -33,7 +33,7 @@ public abstract class IndexSecurity : BasketSecurity
 /// <summary>
 /// The instruments basket, based on weigh-scales <see cref="Weights"/>.
 /// </summary>
-[BasketCode("WI")]
+[BasketCode(BasketCodes.WeightedIndex)]
 public class WeightedIndexSecurity : IndexSecurity
 {
 	/// <summary>
@@ -64,12 +64,16 @@ public class WeightedIndexSecurity : IndexSecurity
 	/// <inheritdoc />
 	protected override void FromSerializedString(string text)
 	{
-		lock (Weights.SyncRoot)
+		using (Weights.EnterScope())
 		{
 			Weights.Clear();
 			Weights.AddRange(text.SplitByComma().Select(p =>
 			{
 				var parts = p.SplitByEqual();
+
+				if (parts.Length < 2)
+					throw new InvalidOperationException($"Invalid format: {p}");
+
 				return new KeyValuePair<SecurityId, decimal>(parts[0].ToSecurityId(), parts[1].To<decimal>());
 			}));
 		}

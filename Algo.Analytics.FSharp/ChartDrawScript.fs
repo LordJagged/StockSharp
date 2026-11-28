@@ -10,6 +10,8 @@ open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
 
+open FSharp.Control
+
 open StockSharp.Algo.Analytics
 open StockSharp.Algo.Storages
 open StockSharp.Algo.Candles
@@ -34,48 +36,54 @@ type ChartDrawScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // Create two charts: lineChart and histogramChart
-                let lineChart = panel.CreateChart<DateTime, decimal>()
-                let histogramChart = panel.CreateChart<DateTime, decimal>()
+            task {
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
+                else
+                    // Create two charts: lineChart and histogramChart
+                    let lineChart = panel.CreateChart<DateTime, decimal>()
+                    let histogramChart = panel.CreateChart<DateTime, decimal>()
+                    let mutable idx = 0
 
-                // Iterate over each security
-                for security in securities do
-                    // Stop if user cancels script execution
-                    if cancellationToken.IsCancellationRequested then
-                        ()
-                    else
-                        let candlesSeries = Dictionary<DateTime, decimal>()
-                        let volsSeries = Dictionary<DateTime, decimal>()
+                    // Iterate over each security
+                    for security in securities do
+                        // Stop if user cancels script execution
+                        if not cancellationToken.IsCancellationRequested then
+                            idx <- idx + 1
+                            logs.LogInfo("Processing {0} of {1}: {2}...", idx, securities.Length, security)
 
-                        // Get candle storage for this security
-                        let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+                            let candlesSeries = Dictionary<DateTime, decimal>()
+                            let volsSeries = Dictionary<DateTime, decimal>()
 
-                        // Load candles within the specified date range
-                        let candles = candleStorage.Load(fromDate, toDate)
+                            // Get candle storage for this security
+                            let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+                            let mutable prevDate = DateOnly.MinValue
 
-                        // Fill dictionaries with close price and volume
-                        for candle in candles do
-                            candlesSeries.[candle.OpenTime] <- candle.ClosePrice
-                            volsSeries.[candle.OpenTime] <- candle.TotalVolume
+                            // Load candles and fill dictionaries
+                            do! candleStorage.LoadAsync(fromDate, toDate)
+                                |> TaskSeq.iter (fun candle ->
+                                    let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                    if currDate <> prevDate then
+                                        prevDate <- currDate
+                                        logs.LogInfo("  {0}...", currDate)
 
-                        // Draw close prices as a dashed line
-                        lineChart.Append(
-                            sprintf "%O (close)" security,
-                            candlesSeries.Keys,
-                            candlesSeries.Values,
-                            DrawStyles.DashedLine
-                        )
+                                    candlesSeries.[candle.OpenTime] <- candle.ClosePrice
+                                    volsSeries.[candle.OpenTime] <- candle.TotalVolume
+                                )
 
-                        // Draw volumes as a histogram
-                        histogramChart.Append(
-                            sprintf "%O (vol)" security,
-                            volsSeries.Keys,
-                            volsSeries.Values,
-                            DrawStyles.Histogram
-                        )
+                            // Draw close prices as a dashed line
+                            lineChart.Append(
+                                sprintf "%O (close)" security,
+                                candlesSeries.Keys,
+                                candlesSeries.Values,
+                                DrawStyles.DashedLine
+                            )
 
-                Task.CompletedTask
+                            // Draw volumes as a histogram
+                            histogramChart.Append(
+                                sprintf "%O (vol)" security,
+                                volsSeries.Keys,
+                                volsSeries.Values,
+                                DrawStyles.Histogram
+                            )
+            }

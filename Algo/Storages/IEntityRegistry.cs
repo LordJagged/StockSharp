@@ -3,13 +3,8 @@ namespace StockSharp.Algo.Storages;
 /// <summary>
 /// The interface describing the trade objects storage.
 /// </summary>
-public interface IEntityRegistry
+public interface IEntityRegistry : IAsyncDisposable
 {
-	/// <summary>
-	/// The time delayed action.
-	/// </summary>
-	DelayAction DelayAction { get; set; }
-
 	/// <summary>
 	/// List of exchanges.
 	/// </summary>
@@ -49,5 +44,5 @@ public interface IEntityRegistry
 	/// Initialize the storage.
 	/// </summary>
 	/// <returns>Possible errors with storage names. Empty dictionary means initialization without any issues.</returns>
-	IDictionary<object, Exception> Init();
+	ValueTask<Dictionary<object, Exception>> InitAsync(CancellationToken cancellationToken);
 }

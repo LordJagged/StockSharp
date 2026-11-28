@@ -5,6 +5,7 @@ namespace StockSharp.Messages;
 /// </summary>
 [DataContract]
 [Serializable]
+[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.BoardsKey)]
 public class BoardMessage : BaseSubscriptionIdMessage<BoardMessage>
 {
 	/// <summary>
@@ -40,7 +41,7 @@ public class BoardMessage : BaseSubscriptionIdMessage<BoardMessage>
 		GroupName = LocalizedStrings.GeneralKey)]
 	public TimeSpan ExpiryTime { get; set; }
 
-	private WorkingTime _workingTime = new() { IsEnabled = true };
+	private WorkingTime _workingTime = new();
 
 	/// <summary>
 	/// Board working hours.

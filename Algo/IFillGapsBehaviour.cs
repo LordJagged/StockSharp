@@ -13,8 +13,9 @@ public interface IFillGapsBehaviour
 	/// <param name="from"><see cref="MarketDataMessage.From"/></param>
 	/// <param name="to"><see cref="MarketDataMessage.To"/></param>
 	/// <param name="fillGaps"><see cref="FillGapsDays"/></param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>Operation result. <see langword="null"/> no any gaps.</returns>
-	(DateTime? gapStart, DateTime? gapEnd) TryGetNextGap(SecurityId secId, DataType dataType, DateTime from, DateTime to, FillGapsDays fillGaps);
+	ValueTask<(DateTime? gapStart, DateTime? gapEnd)> TryGetNextGapAsync(SecurityId secId, DataType dataType, DateTime from, DateTime to, FillGapsDays fillGaps, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -29,50 +30,42 @@ public class StorageFillGapsBehaviour(IMarketDataDrive drive, StorageFormats for
 {
 	private readonly IMarketDataDrive _drive = drive ?? throw new ArgumentNullException(nameof(drive));
 
-	(DateTime?, DateTime?) IFillGapsBehaviour.TryGetNextGap(SecurityId secId, DataType dataType, DateTime from, DateTime to, FillGapsDays fillGaps)
+	async ValueTask<(DateTime?, DateTime?)> IFillGapsBehaviour.TryGetNextGapAsync(SecurityId secId, DataType dataType, DateTime from, DateTime to, FillGapsDays fillGaps, CancellationToken cancellationToken)
 	{
 		if (from >= to)
 			return default;
 
-		var existing = _drive.GetStorageDrive(secId, dataType, format).GetDates().Where(d => from <= d || d <= to).ToSet();
+		var dates = _drive.GetStorageDrive(secId, dataType, format).GetDatesAsync();
+		var fromDate = from.Date;
+		var toDate = to.Date;
+		var existing = await dates
+			.Select(d => d.Date)
+			.Where(d => fromDate <= d && d <= toDate)
+			.ToHashSetAsync(cancellationToken: cancellationToken);
+
+		if (existing.Count == 0)
+			return (from, to);
 
 		DateTime? gapStart = null;
-		DateTime? gapEnd = null;
+		DateTime? lastMissing = null;
 
-		if (existing.Count > 0)
+		foreach (var required in fromDate.Range(toDate, TimeSpan.FromDays(1)).Where(d => fillGaps == FillGapsDays.All || !d.DayOfWeek.IsWeekend()))
 		{
-			foreach (var required in from.Date.Range(to.Date, TimeSpan.FromDays(1)).Where(d => fillGaps == FillGapsDays.All || !d.DayOfWeek.IsWeekend()))
+			if (existing.Contains(required))
 			{
-				if (existing.Remove(required))
-				{
-					if (gapEnd is not null)
-						break;
+				if (gapStart is not null)
+					return (gapStart, lastMissing.Value.EndOfDay().Min(to));
 
-					continue;
-				}
-
-				gapStart ??= required;
-
-				if (existing.Count > 0)
-				{
-					gapEnd = required.EndOfDay();
-
-					if (fillGaps != FillGapsDays.All && required.DayOfWeek == DayOfWeek.Friday)
-						break;
-				}
-				else
-				{
-					gapEnd = to;
-					break;
-				}
+				continue;
 			}
-		}
-		else
-		{
-			gapStart = from;
-			gapEnd = to;
+
+			gapStart ??= required == fromDate ? from : required;
+			lastMissing = required;
+
+			if (fillGaps != FillGapsDays.All && required.DayOfWeek == DayOfWeek.Friday && existing.Any(d => d > required))
+				return (gapStart, required.EndOfDay().Min(to));
 		}
 
-		return (gapStart, gapEnd);
+		return gapStart is null ? default : (gapStart, to);
 	}
 }

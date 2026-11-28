@@ -8,6 +8,7 @@ using Ecng.Serialization;
 using Ecng.Configuration;
 using Ecng.Collections;
 using Ecng.Logging;
+using Ecng.IO;
 
 using StockSharp.Algo;
 using StockSharp.Algo.Strategies;
@@ -25,7 +26,8 @@ public partial class MainWindow
 	
 	private readonly Connector _connector = new();
 	private const string _connectorFile = "ConnectorFile.json";
-	
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
+
 	public MainWindow()
 	{
 		InitializeComponent();
@@ -33,21 +35,25 @@ public partial class MainWindow
 		// registering all connectors
 		ConfigManager.RegisterService<IMessageAdapterProvider>(new InMemoryMessageAdapterProvider(_connector.Adapter.InnerAdapters));
 
-		if (File.Exists(_connectorFile))
-		{
-			_connector.Load(_connectorFile.Deserialize<SettingsStorage>());
-		}
 		_logManager = new LogManager();
 		_logManager.Listeners.Add(new GuiLogListener(Monitor));
 
 		CandleDataTypeEdit.DataType = TimeSpan.FromSeconds(10).TimeFrame();
 	}
 
-	private void Setting_Click(object sender, RoutedEventArgs e)
+	private async void OnLoaded(object sender, RoutedEventArgs e)
 	{
-		if (_connector.Configure(this))
+		ThemeExtensions.ApplyDefaultTheme();
+
+		if (_fileSystem.FileExists(_connectorFile))
+			await _connector.LoadAsync(await _connectorFile.DeserializeAsync<SettingsStorage>(_fileSystem, default), default);
+	}
+
+	private async void Setting_Click(object sender, RoutedEventArgs e)
+	{
+		if (await _connector.ConfigureAsync(this, default))
 		{
-			_connector.Save().Serialize(_connectorFile);
+			await (await _connector.SaveAsync(default)).SerializeAsync(_fileSystem, _connectorFile, true, default);
 		}
 	}
 
@@ -61,7 +67,7 @@ public partial class MainWindow
 		_connector.Connect();
 	}
 
-	private void Start_Click(object sender, RoutedEventArgs e)
+	private async void Start_Click(object sender, RoutedEventArgs e)
 	{
 		if (PortfolioEditor.SelectedPortfolio == null) return;
 		if (SecurityEditor.SelectedSecurity == null) return;
@@ -81,11 +87,11 @@ public partial class MainWindow
 		_strategy.OwnTradeReceived += (s, t) => MyTradeGrid.Trades.TryAdd(t);
 		_strategy.OrderReceived += (s, o) => OrderGrid.Orders.TryAdd(o);
 
-		_strategy.Start();
+		await _strategy.StartAsync();
 	}
 
-	private void Stop_Click(object sender, RoutedEventArgs e)
+	private async void Stop_Click(object sender, RoutedEventArgs e)
 	{
-		_strategy.Stop();
+		await _strategy.StopAsync();
 	}
 }

@@ -8,16 +8,19 @@ public enum MessageOfflineModes
 	/// <summary>
 	/// None.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.NoneKey)]
 	None,
 
 	/// <summary>
 	/// Ignore offline mode and continue processing.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.IgnoreKey)]
 	Ignore,
 
 	/// <summary>
 	/// Cancel message processing and create reply.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.CancelKey)]
 	Cancel,
 }
 
@@ -29,16 +32,19 @@ public enum MessageBackModes
 	/// <summary>
 	/// None.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.NoneKey)]
 	None,
 
 	/// <summary>
 	/// Direct.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.DirectKey)]
 	Direct,
 
 	/// <summary>
 	/// Via whole adapters chain.
 	/// </summary>
+	[Display(ResourceType = typeof(LocalizedStrings), Name = LocalizedStrings.AdapterChainKey)]
 	Chain,
 }
 
@@ -77,12 +83,6 @@ public abstract class Message : Cloneable<Message>, IMessage
 	/// <inheritdoc />
 	[XmlIgnore]
 	public IMessageAdapter Adapter { get; set; }
-
-	/// <summary>
-	/// <see cref="IMessageChannel.SendInMessage"/>
-	/// </summary>
-	[XmlIgnore]
-	public bool Forced { get; set; }
 
 	/// <summary>
 	/// Initialize <see cref="Message"/>.
@@ -130,7 +130,6 @@ public abstract class Message : Cloneable<Message>, IMessage
 			throw new ArgumentNullException(nameof(destination));
 
 		destination.LocalTime = LocalTime;
-		destination.Forced = Forced;
 #if MSG_TRACE
 		destination.StackTrace = StackTrace;
 #endif

@@ -15,6 +15,7 @@ public class OptionsStrikesDiagramElement : DiagramElement
 	private readonly DiagramSocket _outputSocket;
 
 	private Security _asset;
+	private readonly Dictionary<SecurityId, Security[]> _derivatives = [];
 
 	/// <inheritdoc />
 	public override Guid TypeId { get; } = "7B62274F-AD0C-4EF6-812A-C6D9CA733AFD".To<Guid>();
@@ -102,7 +103,9 @@ public class OptionsStrikesDiagramElement : DiagramElement
 		if (_asset.GetCurrentPrice(ServicesRegistry.MarketDataProvider) is not decimal assetPrice)
 			return;
 
-		var options = _asset.GetDerivatives(ServicesRegistry.SecurityProvider, ExpirationDate);
+		IEnumerable<Security> options = _derivatives.TryGetValue(_asset.ToSecurityId(), out var derivatives)
+			? derivatives
+			: throw new InvalidOperationException(LocalizedStrings.SecurityNoFound.Put(_asset.Id));
 
 		var optionType = OptionType;
 
@@ -111,33 +114,29 @@ public class OptionsStrikesDiagramElement : DiagramElement
 
 		var arr = options.ToArray();
 
-		var centralStike = arr.GetCentralStrike(assetPrice);
+		if (arr.GetCentralStrike(assetPrice)?.Strike is not decimal centralStrike)
+			return;
 
-		var leftOffset = LeftOffset;
+		Security[] filtered = [.. arr.FilterByStrikes(centralStrike, LeftOffset, RightOffset)];
 
-		if (leftOffset != null)
+		RaiseProcessOutput(_outputSocket, value.Time, filtered, value);
+	}
+
+	/// <inheritdoc/>
+	protected override async ValueTask OnPrepareAsync(CancellationToken cancellationToken)
+	{
+		await base.OnPrepareAsync(cancellationToken);
+
+		_derivatives.Clear();
+
+		var expirationDate = ExpirationDate;
+
+		foreach (var asset in Strategy.StartSecurities)
 		{
-			arr =
-			[
-				.. arr.Where(o => o.Strike >= centralStike.Strike),
-				.. arr.Where(o => o.Strike < centralStike.Strike).OrderByDescending(o => o.Strike).Take(leftOffset.Value),
-			];
+			_derivatives[asset.ToSecurityId()] = await asset
+				.GetDerivativesAsync(ServicesRegistry.SecurityProvider, expirationDate)
+				.ToArrayAsync(cancellationToken);
 		}
-
-		var rightOffset = RightOffset;
-
-		if (rightOffset != null)
-		{
-			arr =
-			[
-				.. arr.Where(o => o.Strike <= centralStike.Strike),
-				.. arr.Where(o => o.Strike > centralStike.Strike).OrderBy(o => o.Strike).Take(rightOffset.Value),
-			];
-		}
-
-		options = arr;
-
-		RaiseProcessOutput(_outputSocket, value.Time, options, value);
 	}
 
 	/// <inheritdoc/>

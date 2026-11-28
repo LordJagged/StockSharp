@@ -1,5 +1,7 @@
 ﻿namespace StockSharp.Algo;
 
+using StockSharp.Algo.PositionManagement;
+
 partial class MarketRuleHelper
 {
 	#region Portfolio rules
@@ -55,7 +57,7 @@ partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="portfolio">The portfolio to be traced for the event of money decrease below the specific level.</param>
 	/// <param name="provider">The provider of information about portfolios.</param>
-	/// <param name="money">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Limit"/>, specified price is set. Otherwise, shift value is specified.</param>
+	/// <param name="money">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Absolute"/>, specified price is set. Otherwise, shift value is specified.</param>
 	/// <returns>Rule.</returns>
 	public static MarketRule<Portfolio, Portfolio> WhenMoneyLess(this Portfolio portfolio, IPortfolioProvider provider, Unit money)
 	{
@@ -65,7 +67,7 @@ partial class MarketRuleHelper
 		if (money == null)
 			throw new ArgumentNullException(nameof(money));
 
-		var finishMoney = money.Type == UnitTypes.Limit ? money : portfolio.CurrentValue - money;
+		var finishMoney = money.Type == UnitTypes.Percent ? portfolio.CurrentValue - money : money;
 
 		return new PortfolioRule(portfolio, provider, pf => pf.CurrentValue < finishMoney)
 		{
@@ -78,7 +80,7 @@ partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="portfolio">The portfolio to be traced for the event of money increase above the specific level.</param>
 	/// <param name="provider">The provider of information about portfolios.</param>
-	/// <param name="money">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Limit"/>, specified price is set. Otherwise, shift value is specified.</param>
+	/// <param name="money">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Absolute"/>, specified price is set. Otherwise, shift value is specified.</param>
 	/// <returns>Rule.</returns>
 	public static MarketRule<Portfolio, Portfolio> WhenMoneyMore(this Portfolio portfolio, IPortfolioProvider provider, Unit money)
 	{
@@ -88,7 +90,7 @@ partial class MarketRuleHelper
 		if (money == null)
 			throw new ArgumentNullException(nameof(money));
 
-		var finishMoney = money.Type == UnitTypes.Limit ? money : portfolio.CurrentValue + money;
+		var finishMoney = money.Type == UnitTypes.Percent ? portfolio.CurrentValue + money : money;
 
 		return new PortfolioRule(portfolio, provider, pf => pf.CurrentValue > finishMoney)
 		{
@@ -140,7 +142,7 @@ partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="position">The position to be traced for the event of decrease below the specific level.</param>
 	/// <param name="provider">The position provider.</param>
-	/// <param name="value">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Limit"/>, specified price is set. Otherwise, shift value is specified.</param>
+	/// <param name="value">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Absolute"/>, specified price is set. Otherwise, shift value is specified.</param>
 	/// <returns>Rule.</returns>
 	public static MarketRule<Position, Position> WhenLess(this Position position, IPositionProvider provider, Unit value)
 	{
@@ -150,7 +152,7 @@ partial class MarketRuleHelper
 		if (value == null)
 			throw new ArgumentNullException(nameof(value));
 
-		var finishPosition = value.Type == UnitTypes.Limit ? value : position.CurrentValue - value;
+		var finishPosition = value.Type == UnitTypes.Percent ? position.CurrentValue - value : value;
 
 		return new PositionRule(position, provider, pf => pf.CurrentValue < finishPosition)
 		{
@@ -163,7 +165,7 @@ partial class MarketRuleHelper
 	/// </summary>
 	/// <param name="position">The position to be traced of the event of increase above the specific level.</param>
 	/// <param name="provider">The position provider.</param>
-	/// <param name="value">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Limit"/>, specified price is set. Otherwise, shift value is specified.</param>
+	/// <param name="value">The level. If the <see cref="Unit.Type"/> type equals to <see cref="UnitTypes.Absolute"/>, specified price is set. Otherwise, shift value is specified.</param>
 	/// <returns>Rule.</returns>
 	public static MarketRule<Position, Position> WhenMore(this Position position, IPositionProvider provider, Unit value)
 	{
@@ -173,7 +175,7 @@ partial class MarketRuleHelper
 		if (value == null)
 			throw new ArgumentNullException(nameof(value));
 
-		var finishPosition = value.Type == UnitTypes.Limit ? value : position.CurrentValue + value;
+		var finishPosition = value.Type == UnitTypes.Percent ? position.CurrentValue + value : value;
 
 		return new PositionRule(position, provider, pf => pf.CurrentValue > finishPosition)
 		{
@@ -190,6 +192,59 @@ partial class MarketRuleHelper
 	public static MarketRule<Position, Position> Changed(this Position position, IPositionProvider provider)
 	{
 		return new PositionRule(position, provider);
+	}
+
+	#endregion
+
+	#region PositionTargetManager rules
+
+	private sealed class TargetReachedRule : MarketRule<PositionTargetManager, (Security, Portfolio)>
+	{
+		private readonly PositionTargetManager _manager;
+		private readonly Security _security;
+		private readonly Portfolio _portfolio;
+
+		public TargetReachedRule(PositionTargetManager manager, Security security, Portfolio portfolio)
+			: base(manager)
+		{
+			_manager = manager ?? throw new ArgumentNullException(nameof(manager));
+			_security = security;
+			_portfolio = portfolio;
+			_manager.TargetReached += OnTargetReached;
+		}
+
+		private void OnTargetReached(Security security, Portfolio portfolio)
+		{
+			if ((_security is null || _security == security) && (_portfolio is null || _portfolio == portfolio))
+				Activate((security, portfolio));
+		}
+
+		protected override void DisposeManaged()
+		{
+			_manager.TargetReached -= OnTargetReached;
+			base.DisposeManaged();
+		}
+	}
+
+	/// <summary>
+	/// Create a rule that fires when target position is reached.
+	/// </summary>
+	/// <param name="manager">Position target manager.</param>
+	/// <param name="security">Security to filter (null for any).</param>
+	/// <param name="portfolio">Portfolio to filter (null for any).</param>
+	/// <returns>Rule.</returns>
+	public static MarketRule<PositionTargetManager, (Security, Portfolio)> WhenTargetReached(
+		this PositionTargetManager manager,
+		Security security = null,
+		Portfolio portfolio = null)
+	{
+		if (manager is null)
+			throw new ArgumentNullException(nameof(manager));
+
+		return new TargetReachedRule(manager, security, portfolio)
+		{
+			Name = "Target reached" + (security is not null ? $" {security}" : string.Empty)
+		};
 	}
 
 	#endregion

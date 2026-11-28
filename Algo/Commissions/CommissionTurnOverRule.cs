@@ -37,46 +37,58 @@ public class CommissionTurnOverRule : CommissionRule
 	/// <inheritdoc />
 	public override void Reset()
 	{
-		_currentTurnOver = 0;
+		using (EnterScope())
+			_currentTurnOver = 0;
+
 		base.Reset();
 	}
 
 	/// <inheritdoc />
-	public override decimal? Process(ExecutionMessage message)
+	protected override ValueTask<decimal?> OnProcessAsync(ExecutionMessage message, CancellationToken cancellationToken)
+		=> new(Calculate(message));
+
+	private decimal? Calculate(ExecutionMessage message)
 	{
 		if (!message.HasTradeInfo())
 			return null;
 
-		_currentTurnOver += message.GetTradePrice() * message.SafeGetVolume();
+		var turnOver = TurnOver;
 
-		if (TurnOver <= 0m)
+		if (turnOver <= 0m)
 			return null;
 
-		// Number of full thresholds passed
-		var times = (int)(_currentTurnOver / TurnOver);
+		using (EnterScope())
+		{
+			_currentTurnOver += message.GetTradePrice() * message.SafeGetVolume();
 
-		if (times == 0)
-			return null;
+			// Number of full thresholds passed
+			var timesDecimal = _currentTurnOver / turnOver;
 
-		// Subtract applied thresholds, keep remainder
-		_currentTurnOver -= times * TurnOver;
+			if (timesDecimal < 1m)
+				return null;
 
-		// Return aggregated commission for passed thresholds
-		return (decimal)Value * times;
+			var times = (long)timesDecimal;
+
+			// Subtract applied thresholds, keep remainder
+			_currentTurnOver -= times * turnOver;
+
+			// Return aggregated commission for passed thresholds
+			return (decimal)Value * times;
+		}
 	}
 
 	/// <inheritdoc />
-	public override void Save(SettingsStorage storage)
+	public override async Task SaveAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Save(storage);
+		await base.SaveAsync(storage, cancellationToken);
 
 		storage.SetValue(nameof(TurnOver), TurnOver);
 	}
 
 	/// <inheritdoc />
-	public override void Load(SettingsStorage storage)
+	public override async Task LoadAsync(SettingsStorage storage, CancellationToken cancellationToken)
 	{
-		base.Load(storage);
+		await base.LoadAsync(storage, cancellationToken);
 
 		TurnOver = storage.GetValue<decimal>(nameof(TurnOver));
 	}

@@ -10,6 +10,8 @@ open Ecng.Common
 open Ecng.Drawing
 open Ecng.Logging
 
+open FSharp.Control
+
 open StockSharp.Algo.Analytics
 open StockSharp.Algo.Storages
 open StockSharp.Algo.Candles
@@ -34,45 +36,49 @@ type TimeVolumeScript() =
                 cancellationToken: CancellationToken
             ) : Task =
 
-            if securities.Length = 0 then
-                logs.LogWarning("No instruments.")
-                Task.CompletedTask
-            else
-                // This script processes only the first instrument
-                let security = securities.First()
-
-                // Get candle storage
-                let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
-
-                // Get available dates within the specified period
-                let dates = candleStorage.GetDates(fromDate, toDate).ToArray()
-
-                if dates.Length = 0 then
-                    logs.LogWarning("no data")
-                    Task.CompletedTask
+            task {
+                if securities.Length = 0 then
+                    logs.LogWarning("No instruments.")
                 else
-                    // Group candles by hour (truncate open time to 1 hour)
-                    let rows =
-                        candleStorage
-                            .Load(fromDate, toDate)
-                            .GroupBy(fun c ->
-                                // c.OpenTime.TimeOfDay.Truncate(TimeSpan.FromHours(1))
-                                let truncated = c.OpenTime.TimeOfDay.Truncate(TimeSpan.FromHours(1.0))
-                                truncated
+                    // This script processes only the first instrument
+                    let security = securities.First()
+
+                    logs.LogInfo("Processing {0}...", security)
+
+                    // Get candle storage
+                    let candleStorage = storage.GetCandleMessageStorage(security, dataType, drive, format)
+
+                    // Get available dates within the specified period
+                    let datesSeq = candleStorage.GetDatesAsync(fromDate, toDate)
+                    let! dates = datesSeq.ToArrayAsync(cancellationToken)
+
+                    if dates.Length = 0 then
+                        logs.LogWarning("no data")
+                    else
+                        // Group candles by hour (truncate open time to 1 hour)
+                        let rows = Dictionary<TimeSpan, decimal>()
+                        let mutable prevDate = DateOnly.MinValue
+
+                        do! candleStorage.LoadAsync(fromDate, toDate)
+                            |> TaskSeq.iter (fun candle ->
+                                let currDate = DateOnly.FromDateTime(candle.OpenTime.Date)
+                                if currDate <> prevDate then
+                                    prevDate <- currDate
+                                    logs.LogInfo("  {0}...", currDate)
+
+                                let hour = candle.OpenTime.TimeOfDay.Truncate(TimeSpan.FromHours(1.0))
+                                match rows.TryGetValue(hour) with
+                                | true, volume -> rows.[hour] <- volume + candle.TotalVolume
+                                | false, _ -> rows.[hour] <- candle.TotalVolume
                             )
-                            .ToDictionary(
-                                (fun g -> g.Key),
-                                (fun g -> g.Sum(fun c -> c.TotalVolume))
-                            )
 
-                    // Create a grid with two columns: Time, Volume
-                    let grid = panel.CreateGrid("Time", "Volume")
+                        // Create a grid with two columns: Time, Volume
+                        let grid = panel.CreateGrid("Time", "Volume")
 
-                    // Fill the grid with data (hour -> volume)
-                    for KeyValue(hour, volume) in rows do
-                        grid.SetRow(hour, volume)
+                        // Fill the grid with data (hour -> volume)
+                        for KeyValue(hour, volume) in rows do
+                            grid.SetRow(hour, volume)
 
-                    // Sort the grid by the "Volume" column in descending order
-                    grid.SetSort("Volume", false)
-
-                    Task.CompletedTask
+                        // Sort the grid by the "Volume" column in descending order
+                        grid.SetSort("Volume", false)
+            }

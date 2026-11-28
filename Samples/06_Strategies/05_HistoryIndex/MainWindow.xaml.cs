@@ -8,8 +8,8 @@ using Ecng.Compilation;
 using Ecng.Configuration;
 using Ecng.Compilation.Roslyn;
 using Ecng.Logging;
+using Ecng.IO;
 
-using StockSharp.Algo;
 using StockSharp.Algo.Expressions;
 using StockSharp.Algo.Storages;
 using StockSharp.Algo.Testing;
@@ -35,6 +35,7 @@ public partial class MainWindow
 	private readonly LogManager _logManager;
 
 	private readonly string _pathHistory = Paths.HistoryDataPath;
+	private readonly IFileSystem _fileSystem = Paths.FileSystem;
 
 	public MainWindow()
 	{
@@ -50,27 +51,29 @@ public partial class MainWindow
 		DatePickerEnd.SelectedDate = Paths.HistoryEndDate;
 	}
 
+	private void OnLoaded(object sender, RoutedEventArgs e)
+	{
+		ThemeExtensions.ApplyDefaultTheme();
+	}
+
 	private void Start_Click(object sender, RoutedEventArgs e)
 	{
 		_security = new Security
 		{
-			Id = "SBER@TQBR",
-			Code = "SBER",
-			PriceStep = 0.01m,
-			Board = ExchangeBoard.Micex,
+			Id = Paths.HistoryDefaultSecurity,
+			Board = ExchangeBoard.Binance,
 		};
 		_indexSecurity = new ExpressionIndexSecurity()
 		{
-			Id = "IndexInstr@TQBR",
-			Code = "IndexInstr",
-			Expression = "SBER@TQBR/2 + SBER@TQBR*100",
-			Board = ExchangeBoard.Micex,
+			Id = "Index" + Paths.HistoryDefaultSecurity,
+			Expression = $"{_security.Id}/2 + {_security.Id}*100",
+			Board = ExchangeBoard.Binance,
 		};
 
 		_portfolio = new Portfolio { Name = "test portfolio", BeginValue = 10000000 };
 		var storageRegistry = new StorageRegistry
 		{
-			DefaultDrive = new LocalMarketDataDrive(_pathHistory),
+			DefaultDrive = new LocalMarketDataDrive(_fileSystem, _pathHistory),
 		};
 		_connector = new HistoryEmulationConnector(new[] { _security, _indexSecurity }, new[] { _portfolio })
 		{
@@ -103,11 +106,11 @@ public partial class MainWindow
 		_connector.Connect();
 	}
 
-	private void Connector_Connected()
+	private async void Connector_Connected()
 	{
 		_connector.Subscribe(new(DataType.Ticks, _security));
 		_connector.Subscribe(_subscription);
-		_connector.Start();
+		await _connector.StartAsync();
 	}
 
 	private void Processing(Subscription subscription, ICandleMessage candle)

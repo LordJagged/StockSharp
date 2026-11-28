@@ -196,3 +196,10 @@ Help.7z
 Documentation.shfbproj_Ivan
 
 .vs/
+
+.claude
+/reviewResults
+nul
+
+# Python validation scripts
+__pycache__/

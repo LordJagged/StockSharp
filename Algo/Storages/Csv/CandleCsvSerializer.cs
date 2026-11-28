@@ -21,20 +21,20 @@ public class CandleCsvSerializer<TCandleMessage>(SecurityId securityId, DataType
 		{
 		}
 
-		public override void Read(Stream stream)
+		public override async ValueTask ReadAsync(Stream stream, CancellationToken cancellationToken)
 		{
-			Do.Invariant(() =>
+			await Do.InvariantAsync(async () =>
 			{
 				var count = 0;
 				var firstTimeRead = false;
 
-				var reader = stream.CreateCsvReader(serializer.Encoding);
+				using var reader = stream.CreateCsvReader(serializer.Encoding);
 
-				while (reader.NextLine())
+				while (await reader.NextLineAsync(cancellationToken))
 				{
-					var message = serializer.Read(reader, this);
-
-					var openTime = message.OpenTime;
+					// Only the open time is needed here. Building a whole candle per row - prices,
+					// volume, build-from, seq num - merely to count the rows dominated this read.
+					var openTime = reader.ReadTime(Date);
 
 					if (!firstTimeRead)
 					{
@@ -77,37 +77,30 @@ public class CandleCsvSerializer<TCandleMessage>(SecurityId securityId, DataType
 	}
 
 	/// <inheritdoc />
-	public override void Serialize(Stream stream, IEnumerable<TCandleMessage> data, IMarketDataMetaInfo metaInfo)
+	public override ValueTask SerializeAsync(Stream stream, IEnumerable<TCandleMessage> data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
 		var candleMetaInfo = (CandleCsvMetaInfo)metaInfo;
 
 		var toWrite = candleMetaInfo.Process(data);
 
-		Do.Invariant(() =>
+		return Do.InvariantAsync(async () =>
 		{
-			var writer = stream.CreateCsvWriter(Encoding);
+			using var writer = stream.CreateCsvWriter(Encoding);
 
-			try
+			foreach (var item in toWrite)
 			{
-				foreach (var item in toWrite)
-				{
-					Write(writer, item, candleMetaInfo);
-				}
+				await WriteAsync(writer, item, candleMetaInfo, cancellationToken);
 			}
-			finally
-			{
-				writer.Flush();
-			}
-		});
+		}).AsValueTask();
 	}
 
 	/// <inheritdoc />
-	protected override void Write(CsvFileWriter writer, TCandleMessage data, IMarketDataMetaInfo metaInfo)
+	protected override ValueTask WriteAsync(CsvFileWriter writer, TCandleMessage data, IMarketDataMetaInfo metaInfo, CancellationToken cancellationToken)
 	{
 		if (data.State == CandleStates.Active)
 			throw new ArgumentException(LocalizedStrings.CandleActiveNotSupport.Put(data), nameof(data));
 
-		writer.WriteRow(data.OpenTime.WriteTime().Concat(
+		return writer.WriteRowAsync(data.OpenTime.WriteTime().Concat(
 		[
 			data.OpenPrice.ToString(),
 			data.HighPrice.ToString(),
@@ -117,7 +110,7 @@ public class CandleCsvSerializer<TCandleMessage>(SecurityId securityId, DataType
 		]).Concat(data.BuildFrom.ToCsv()).Concat(
 		[
 			data.SeqNum.DefaultAsNull().ToString(),
-		]));
+		]), cancellationToken);
 	}
 
 	/// <inheritdoc />
